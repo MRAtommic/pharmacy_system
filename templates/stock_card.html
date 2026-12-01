@@ -996,7 +996,7 @@
                     <td colspan="4" class="col-opening-merged">
                         ยอดยกมา จากปีงบประมาณ <span id="textFiscalYear" contenteditable="true">{{ opening_fiscal_year }}</span>
                     </td>
-                    <td class="col-balance" id="cellOpeningBalance">{{ opening_balance }}</td>
+                    <td class="col-balance" id="cellOpeningBalance" onclick="openOpeningBalanceModal()" style="cursor: pointer;" title="คลิกเพื่อแก้ไขยอดยกมา">{{ opening_balance }}</td>
                     <td class="col-price" id="cellOpeningPrice">{{ opening_value_formatted or '0' }}</td>
                     <td class="col-lot-exp" contenteditable="true" id="cellOpeningLotExp" title="คลิกเพื่อพิมพ์/แก้ไข Lot/Exp ยอดยกมา">{{ (opening_lot_exp if opening_lot_exp is defined else '-') | safe }}</td>
                     <td class="col-sign" contenteditable="true" id="signOpeningBalance" title="คลิกเพื่อพิมพ์/แก้ไขชื่อผู้ลงชื่อ">{{ opening_sign | default('') }}</td>
@@ -1263,7 +1263,7 @@
                     <td colspan="4" class="col-opening-merged">
                         ยอดยกมา จากปีงบประมาณ <span id="textFiscalYear" contenteditable="true">${currentFiscalYear}</span>
                     </td>
-                    <td class="col-balance" id="cellOpeningBalance">${openingBalFormatted}</td>
+                    <td class="col-balance" id="cellOpeningBalance" onclick="openOpeningBalanceModal()" style="cursor: pointer;" title="คลิกเพื่อแก้ไขยอดยกมา">${openingBalFormatted}</td>
                     <td class="col-price">${openingPriceFormatted}</td>
                     <td class="col-lot-exp" contenteditable="true" id="cellOpeningLotExp" title="คลิกเพื่อพิมพ์/แก้ไข Lot/Exp">${openingLotExp}</td>
                     <td class="col-sign" contenteditable="true" id="signOpeningBalance" title="คลิกเพื่อพิมพ์/แก้ไขชื่อผู้ลงชื่อ">${escapeHtml(currentSign)}</td>
@@ -1532,6 +1532,7 @@
             packSize: {{ pack_size | default(0) | tojson }},
             packUnit: {{ (pack_unit or 'กล่อง') | tojson }},
             baseUnit: {{ (base_unit or 'หน่วย') | tojson }},
+            unitMode: {{ (unit_mode or 'unit') | tojson }},
             openingBalance: {{ opening_balance | default(0) | tojson }},
             fiscalYear: {{ (opening_fiscal_year or '2569') | string | tojson }}
         };
@@ -1542,6 +1543,7 @@
             obState.packSize = Number(d.pack_size || d.drug.pack_size || 0);
             obState.packUnit = d.pack_unit || d.drug.pack_unit || 'กล่อง';
             obState.baseUnit = d.base_unit || d.drug.unit || 'หน่วย';
+            obState.unitMode = d.unit_mode || 'unit';
             obState.openingBalance = Number(d.opening_balance || 0);
             obState.fiscalYear = (d.drug.opening_fiscal_year || document.getElementById('textFiscalYear')?.innerText || '2569').trim();
         }
@@ -1567,8 +1569,7 @@
 
             const unitSel = document.getElementById('obUnitSelect');
             const qtyInp = document.getElementById('obQtyInput');
-            const modeSel = document.getElementById('selectUnitMode');
-            const isPackDisplay = obState.packSize > 1 && (!modeSel || modeSel.value !== 'unit');
+            const isPackDisplay = obState.packSize > 1 && obState.unitMode === 'pack';
             if (obState.packSize > 1) {
                 unitSel.innerHTML = `<option value="pack">${escapeHtml(obState.packUnit)}</option><option value="unit">${escapeHtml(obState.baseUnit)}</option>`;
                 unitSel.value = isPackDisplay ? 'pack' : 'unit';
