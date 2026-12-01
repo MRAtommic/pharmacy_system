@@ -161,8 +161,9 @@
                                 <option value="วิตามินและอาหารเสริม">วิตามินและอาหารเสริม</option>
                                 <option value="เวชภัณฑ์และอุปกรณ์">เวชภัณฑ์และอุปกรณ์</option>
                             </select>
-                            <button type="button" class="btn btn-outline btn-icon category-manage-btn" onclick="openCategoryManagerModal()" title="จัดการหมวดหมู่ยา (เพิ่ม/แก้ไข/ลบ)" style="height: 38px; width: 38px; min-width: 38px; border-radius: 9999px; flex-shrink: 0;">
+                            <button type="button" class="btn btn-outline category-manage-btn" onclick="openCategoryManagerModal()" title="จัดการหมวดหมู่ยา (เพิ่ม/แก้ไข/ลบ)" style="height: 38px; padding: 0 0.75rem; border-radius: 9999px; flex-shrink: 0; font-size: 0.8125rem; font-weight: 600; display: inline-flex; align-items: center; gap: 0.35rem; white-space: nowrap;">
                                 <i class="fas fa-tags" style="color: var(--teal-600);"></i>
+                                <span>เพิ่มหมวดหมู่</span>
                             </button>
                         </div>
 
@@ -607,7 +608,7 @@
     <!-- ─────────────────────────────────────────────────────────────
          MODAL: CATEGORY MANAGER (จัดการหมวดหมู่ยา)
          ───────────────────────────────────────────────────────────── -->
-    <div class="modal-overlay" id="categoryManagerModal" onclick="if(event.target===this)closeCategoryManagerModal()">
+    <div class="modal-overlay" id="categoryManagerModal" style="z-index: 10050;" onclick="if(event.target===this)closeCategoryManagerModal()">
         <div class="modal-box" style="max-width: 500px; width: 92%;">
             <div class="modal-header">
                 <div style="display: flex; align-items: center; gap: 0.65rem;">
@@ -2444,6 +2445,6 @@
         window.CURRENT_USER_NAME = "{{ (current_user.name or current_user.email or '') | e }}";
         window.CURRENT_USER_EMAIL = "{{ (current_user.email or '') | e }}";
     </script>
-    <script src="{{ base_prefix | default('') }}/static/js/app.js?v=73.0"></script>
+    <script src="{{ base_prefix | default('') }}/static/js/app.js?v=74.0"></script>
 </body>
 </html>

@@ -6456,7 +6456,7 @@ function renderCategoryFilterOptions() {
     currentCategories.forEach(cat => {
         html += `<option value="${escapeHtml(cat.name)}">${escapeHtml(cat.name)}</option>`;
     });
-    // (Category management opens only from the tag button next to this filter.)
+    html += '<option value="__manage__">+ เพิ่ม / จัดการหมวดหมู่...</option>';
     filterSelect.innerHTML = html;
     
     // Restore previous selection if valid
@@ -6487,8 +6487,23 @@ function renderDrugCategoryInputOptions(selectedCategory = null) {
     if (currentVal && !found && currentVal !== '__manage__') {
         html += `<option value="${escapeHtml(currentVal)}" selected>${escapeHtml(currentVal)} (เดิม)</option>`;
     }
-    
+    html += '<option value="__manage__">+ เพิ่มหมวดหมู่ใหม่...</option>';
+
     catSelect.innerHTML = html;
+    if (!catSelect.dataset.manageBound) {
+        catSelect.dataset.manageBound = '1';
+        catSelect.addEventListener('change', () => {
+            if (catSelect.value === '__manage__') {
+                catSelect.value = catSelect.dataset.lastValid || 'ทั่วไป';
+                openCategoryManagerModal();
+            } else {
+                catSelect.dataset.lastValid = catSelect.value;
+            }
+        });
+    }
+    if (catSelect.value && catSelect.value !== '__manage__') {
+        catSelect.dataset.lastValid = catSelect.value;
+    }
 }
 
 function openCategoryManagerModal() {
@@ -6611,6 +6626,11 @@ async function submitAddCategory() {
             nameInput.value = '';
             showToast(`เพิ่มหมวดหมู่ "${name}" เรียบร้อยแล้ว`, 'success');
             await loadCategories();
+            const drugCatSel = document.getElementById('drugCategoryInput');
+            if (drugCatSel && document.getElementById('drugModal')?.classList.contains('active')) {
+                drugCatSel.value = name;
+                drugCatSel.dataset.lastValid = name;
+            }
             loadDrugs();
         } else {
             showToast(data.error || 'ไม่สามารถเพิ่มหมวดหมู่ได้', 'error');
