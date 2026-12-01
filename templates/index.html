@@ -888,9 +888,11 @@
                     <div class="form-group">
                         <label class="form-label">จำนวน *</label>
                         <div style="display: flex; gap: 0.5rem; align-items: center;">
-                            <input type="number" id="dispenseQtyInput" class="form-input" min="0.001" step="any" value="1" style="font-size: 1.25rem; font-weight: 700; text-align: center;" required oninput="onDispenseQtyChange()">
+                            <input type="number" id="dispenseQtyInput" class="form-input" min="0.001" step="any" value="1" style="font-size: 1.25rem; font-weight: 700; text-align: center; flex: 1;" required oninput="onDispenseQtyChange()">
+                            <select id="dispenseUnitSelect" class="form-select" style="display: none; width: 115px;" onchange="onDispenseUnitChange()" title="เลือกหน่วยที่ต้องการตัดสต็อก"></select>
                             <span id="dispenseUnitLabel" style="font-weight: 600; color: var(--text-muted); min-width: 45px;">เม็ด</span>
                         </div>
+                        <small id="dispensePackHint" style="display: none; font-size: 0.75rem; color: var(--text-muted); margin-top: 4px;"></small>
                         <!-- Real-time High Qty Notice -->
                         <div id="dispenseHighQtyAlert" class="high-qty-alert-box" style="display: none; margin-top: 0.5rem; padding: 0.65rem 0.85rem; border-radius: 8px; font-size: 0.775rem; line-height: 1.45;">
                             <div style="display: flex; align-items: flex-start; gap: 0.4rem;">

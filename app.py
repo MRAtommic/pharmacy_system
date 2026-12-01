@@ -1295,6 +1295,18 @@ def dispense_stock():
     if not drug_id:
         return jsonify({"ok": False, "error": "กรุณาระบุรหัสยาที่ต้องการตัดสต็อก"}), 400
 
+    if str(data.get("input_unit") or "").lower() == "pack":
+        drug_row = database.get_drug_by_id(int(drug_id)) if str(drug_id).isdigit() else None
+        pack_size = (drug_row or {}).get("pack_size") or 0
+        if not pack_size or pack_size <= 1:
+            return jsonify({"ok": False, "error": "ยานี้ยังไม่ได้ตั้ง 'จำนวนต่อกล่อง' จึงตัดจ่ายเป็นกล่องไม่ได้"}), 400
+        pack_unit = (drug_row.get("pack_unit") or "กล่อง").strip() or "กล่อง"
+        pack_tag = f"[จ่าย {quantity:g} {pack_unit}]"
+        if pack_tag not in notes:
+            notes = (notes + f" {pack_tag}").strip()
+        q_base = round(float(quantity) * pack_size, 6)
+        quantity = int(q_base) if float(q_base).is_integer() else q_base
+
     # Anti double-click guard on backend
     user_key = actor_email or request.remote_addr or "client"
     if not _check_and_set_dispense_lock(user_key, drug_id, quantity, patient_name, ttl=2.0):

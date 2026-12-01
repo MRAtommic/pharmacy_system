@@ -1190,14 +1190,70 @@ let pendingDispensePayload = null;
 let dispenseModalOpenedAt = 0;
 let isCameraScanLocked = false;
 
+function dispensePackSize(drug) {
+    const ps = drug ? Number(drug.pack_size) : 0;
+    return ps > 1 ? ps : 0;
+}
+
+function dispenseUsesPack() {
+    const sel = document.getElementById('dispenseUnitSelect');
+    return !!sel && sel.style.display !== 'none' && sel.value === 'pack';
+}
+
+function dispenseBaseQty(inputQty, drug = selectedDrugForDispense) {
+    const ps = dispensePackSize(drug);
+    if (dispenseUsesPack() && ps > 1) {
+        return Math.round(inputQty * ps * 1000000) / 1000000;
+    }
+    return inputQty;
+}
+
+function onDispenseUnitChange() {
+    if (!selectedDrugForDispense) return;
+    const drug = selectedDrugForDispense;
+    const sel = document.getElementById('dispenseUnitSelect');
+    const qtyInp = document.getElementById('dispenseQtyInput');
+    const ps = dispensePackSize(drug);
+    if (sel && ps && qtyInp && qtyInp.value) {
+        const prev = sel.dataset.mode || 'unit';
+        const now = sel.value;
+        if (prev !== now) {
+            const qv = parseFloat(qtyInp.value);
+            if (!isNaN(qv) && qv > 0) {
+                qtyInp.value = now === 'pack'
+                    ? Math.max(1, Math.round((qv / ps) * 10000) / 10000)
+                    : Math.round(qv * ps * 10000) / 10000;
+            }
+        }
+        sel.dataset.mode = now;
+    }
+    onDispenseQtyChange();
+}
+
 function onDispenseQtyChange() {
     if (!selectedDrugForDispense) return;
     const drug = selectedDrugForDispense;
-    const qty = parseFloat(document.getElementById('dispenseQtyInput')?.value) || 0;
+    const inputQty = parseFloat(document.getElementById('dispenseQtyInput')?.value) || 0;
+    const ps = dispensePackSize(drug);
+    const usesPack = dispenseUsesPack() && ps > 1;
+    const qty = dispenseBaseQty(inputQty, drug);
     const currentStock = Number(drug.stock_qty) || 0;
     const alertEl = document.getElementById('dispenseHighQtyAlert');
     const alertText = document.getElementById('dispenseHighQtyAlertText');
     const submitBtn = document.getElementById('btnSubmitDispense');
+    const packHint = document.getElementById('dispensePackHint');
+
+    if (packHint) {
+        if (ps > 1) {
+            const pUnit = drug.pack_unit || 'กล่อง';
+            packHint.textContent = usesPack
+                ? `= ${formatQty(qty)} ${drug.unit} (1 ${pUnit} = ${formatQty(ps)} ${drug.unit})`
+                : `1 ${pUnit} = ${formatQty(ps)} ${drug.unit}`;
+            packHint.style.display = 'block';
+        } else {
+            packHint.style.display = 'none';
+        }
+    }
 
     if (qty > currentStock) {
         if (alertEl) alertEl.style.display = 'block';
@@ -1291,7 +1347,29 @@ function openDispenseModalForDrug(drugOrId, channel = 'WEB_MANUAL', preselectLot
     if (qtyInput) {
         qtyInput.value = 1;
     }
-    document.getElementById('dispenseUnitLabel').innerText = drug.unit;
+    const unitSel = document.getElementById('dispenseUnitSelect');
+    const unitLabel = document.getElementById('dispenseUnitLabel');
+    const ps = dispensePackSize(drug);
+    if (ps > 1 && unitSel) {
+        const pUnit = drug.pack_unit || 'กล่อง';
+        unitSel.innerHTML = `<option value="pack">${escapeHtml(pUnit)}</option><option value="unit">${escapeHtml(drug.unit)}</option>`;
+        const defaultMode = (Number(drug.stock_qty || 0) >= ps) ? 'pack' : 'unit';
+        unitSel.value = defaultMode;
+        unitSel.dataset.mode = defaultMode;
+        unitSel.style.display = '';
+        if (unitLabel) unitLabel.style.display = 'none';
+    } else {
+        if (unitSel) {
+            unitSel.innerHTML = '';
+            unitSel.dataset.mode = 'unit';
+            unitSel.style.display = 'none';
+        }
+        if (unitLabel) {
+            unitLabel.innerText = drug.unit;
+            unitLabel.style.display = '';
+        }
+    }
+    onDispenseQtyChange();
     document.getElementById('dispensePatientInput').value = '';
     document.getElementById('dispenseNoteInput').value = '';
 
@@ -1437,11 +1515,13 @@ async function submitDispense(e) {
 
     const drug = selectedDrugForDispense;
     const qtyRaw = document.getElementById('dispenseQtyInput')?.value;
-    const qty = parseFloat(qtyRaw);
-    if (isNaN(qty) || qty <= 0) {
+    const rawInputQty = parseFloat(qtyRaw);
+    if (isNaN(rawInputQty) || rawInputQty <= 0) {
         showToast('กรุณาระบุจำนวนที่ตัดจ่ายให้มากกว่า 0', 'warning');
         return;
     }
+    const usesPack = dispenseUsesPack();
+    const qty = dispenseBaseQty(rawInputQty, drug);
     const currentStock = Number(drug.stock_qty) || 0;
     const lotId = document.getElementById('dispenseLotSelect')?.value || null;
 
@@ -1459,13 +1539,12 @@ async function submitDispense(e) {
         return;
     }
 
-    if (qty <= 0) {
-        showToast('กรุณาระบุจำนวนตัดจ่ายอย่างน้อย 1 หน่วย', 'warning');
-        return;
-    }
-
     const patient = (document.getElementById('dispensePatientInput')?.value || '').trim();
-    const notes = (document.getElementById('dispenseNoteInput')?.value || '').trim();
+    let notes = (document.getElementById('dispenseNoteInput')?.value || '').trim();
+    if (usesPack) {
+        const pUnit = drug.pack_unit || 'กล่อง';
+        notes = (notes + ` [จ่าย ${rawInputQty} ${pUnit}]`).trim();
+    }
     const dispenser = (document.getElementById('dispenserNameInput')?.value || '').trim() || window.CURRENT_USER_NAME || 'ผู้ดูแลระบบคลังยา (Admin)';
     const channel = currentDispenseChannel || 'WEB_MANUAL';
     const createdAt = (document.getElementById('dispenseCreatedAtInput')?.value || '').trim();
