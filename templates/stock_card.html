@@ -984,8 +984,7 @@
                     <th class="col-particulars">รายการ</th>
                     <th class="col-qty-in">รับ</th>
                     <th class="col-qty-out">จ่าย</th>
-                    {% set active_u = (pack_unit or 'กล่อง') if unit_mode == 'pack' else (base_unit or (selected_drug.unit if selected_drug else '')) %}
-                    <th class="col-balance" id="thBalanceHeader">คงเหลือ{% if active_u %}<span style="font-size: 11px; font-weight: 400;"> ({{ active_u }})</span>{% endif %}</th>
+                    <th class="col-balance" id="thBalanceHeader">คงเหลือ</th>
                     <th class="col-price">ราคา</th>
                     <th class="col-lot-exp">lot/exp.</th>
                     <th class="col-sign">ลงชื่อ</th>
@@ -1193,11 +1192,6 @@
 
             // 1. Update header fields
             syncObStateFromCard(d);
-            const balTh = document.getElementById('thBalanceHeader');
-            if (balTh) {
-                const activeUnit = (d.unit_mode === 'pack') ? (d.pack_unit || 'กล่อง') : (d.base_unit || drug.unit || '');
-                balTh.innerHTML = activeUnit ? `คงเหลือ<span style="font-size: 11px; font-weight: 400;"> (${escapeHtml(activeUnit)})</span>` : 'คงเหลือ';
-            }
             const genericEl = document.getElementById('metaGenericName');
             if (genericEl) genericEl.innerText = drug.generic_name || drug.name || '-';
 
