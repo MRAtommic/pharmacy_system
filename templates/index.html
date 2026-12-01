@@ -763,6 +763,15 @@
                             <input type="number" id="drugPackSizeInput" class="form-input" min="2" step="any" placeholder="เช่น 100" oninput="onDrugPackSizeChange()">
                             <small style="font-size: 0.725rem; color: var(--text-muted); display: block; margin-top: 2px;">ใส่เฉพาะยานับเป็นกล่อง (ถ้านับเป็นขวด/ชิ้นเดี่ยว ให้เว้นว่าง)</small>
                         </div>
+                        <div class="form-group col-span-2" id="drugDefaultDispenseModeGroup">
+                            <label class="form-label"><i class="fas fa-sliders"></i> รูปแบบการตัดสต็อกออกจากคลัง (ตั้งค่าเริ่มต้น)</label>
+                            <select id="drugDefaultDispenseModeInput" class="form-select">
+                                <option value="">อัตโนมัติ (ถ้ามีครบกล่องตัดเป็นกล่อง / มีเศษตัดเป็นหน่วยย่อย)</option>
+                                <option value="pack">ตัดจ่ายเป็นกล่อง (ยกกล่อง)</option>
+                                <option value="unit">ตัดจ่ายเป็นหน่วยย่อย (ขวด / เม็ด / ถุง / หลอด)</option>
+                            </select>
+                            <small style="font-size: 0.725rem; color: var(--text-muted); display: block; margin-top: 2px;">กำหนดเพื่อให้หน้าตัดสต็อกและใบ Stock Card เลือกหน่วยให้อัตโนมัติ ไม่สับสน</small>
+                        </div>
                     </div>
 
                     <!-- SECTION 2: คลังและการเงิน -->
@@ -2445,6 +2454,6 @@
         window.CURRENT_USER_NAME = "{{ (current_user.name or current_user.email or '') | e }}";
         window.CURRENT_USER_EMAIL = "{{ (current_user.email or '') | e }}";
     </script>
-    <script src="{{ base_prefix | default('') }}/static/js/app.js?v=74.0"></script>
+    <script src="{{ base_prefix | default('') }}/static/js/app.js?v=75.0"></script>
 </body>
 </html>

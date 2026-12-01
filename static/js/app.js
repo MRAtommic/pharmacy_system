@@ -901,6 +901,8 @@ function openAddDrugModal() {
     if (lotInput) lotInput.value = '';
     const recDateInput = document.getElementById('drugReceivedDateInput');
     if (recDateInput) recDateInput.value = '';
+    const dmSelect = document.getElementById('drugDefaultDispenseModeInput');
+    if (dmSelect) dmSelect.value = '';
     const fySelect = document.getElementById('drugOpeningFiscalYearInput');
     if (fySelect) fySelect.value = '2569';
     const customFyInput = document.getElementById('drugCustomOpeningFiscalYearInput');
@@ -969,6 +971,7 @@ function openEditDrugModal(id) {
     setVal('drugStrengthInput', drug.strength || '');
     setVal('drugPackagingInput', drug.packaging || '');
     setVal('drugPackSizeInput', drug.pack_size || '');
+    setVal('drugDefaultDispenseModeInput', drug.default_dispense_mode || '');
     setVal('drugStockInput', drug.stock_qty || 0);
     setDrugStockFieldMode(true);
     setVal('drugUnitInput', drug.unit || 'เม็ด');
@@ -1066,6 +1069,11 @@ function onDrugPackSizeChange() {
         onDrugUnitPriceInput('price');
         onDrugUnitPriceInput('cost');
     }
+    const dmSel = document.getElementById('drugDefaultDispenseModeInput');
+    if (dmSel && dmSel.options.length >= 3) {
+        dmSel.options[1].text = ps ? `ตัดจ่ายเป็นกล่อง (1 กล่อง = ${ps} ${unit})` : 'ตัดจ่ายเป็นกล่อง (ยกกล่อง)';
+        dmSel.options[2].text = `ตัดจ่ายเป็นหน่วยย่อย (${unit})`;
+    }
 }
 
 function onDrugUnitPriceInput(which) {      // typed per unit -> show per box
@@ -1105,6 +1113,7 @@ async function saveDrug(e) {
         packaging: getVal('drugPackagingInput'),
         pack_size: parseFloat(getVal('drugPackSizeInput', '')) > 1 ? parseFloat(getVal('drugPackSizeInput', '')) : null,
         pack_unit: 'กล่อง',
+        default_dispense_mode: getVal('drugDefaultDispenseModeInput'),
         stock_qty: parseFloat(getVal('drugStockInput', '0')) || 0,
         opening_fiscal_year: getVal('drugOpeningFiscalYearInput') === 'CUSTOM' ? getVal('drugCustomOpeningFiscalYearInput') : getVal('drugOpeningFiscalYearInput', '2567'),
         unit: getVal('drugUnitInput', 'เม็ด'),
@@ -1123,6 +1132,11 @@ async function saveDrug(e) {
     }
     if (payload.pack_size && payload.pack_size > 1 && ['กล่อง', 'ลัง', 'แพ็ค'].includes(payload.unit)) {
         showToast('เมื่อระบุ "จำนวนต่อ 1 กล่อง" ช่อง "หน่วยนับ *" ต้องเป็นหน่วยย่อย (เช่น เม็ด, แคปซูล, ขวด)', 'warning', 6000);
+        return;
+    }
+    if (payload.default_dispense_mode === 'pack' && !payload.pack_size) {
+        showToast('หากเลือกตัดจ่ายแบบ "ยกกล่อง" กรุณาระบุ "จำนวนต่อ 1 กล่อง" ด้วยครับ', 'warning', 5000);
+        document.getElementById('drugPackSizeInput')?.focus();
         return;
     }
     if (isEdit) {
@@ -1246,9 +1260,11 @@ function onDispenseQtyChange() {
     if (packHint) {
         if (ps > 1) {
             const pUnit = drug.pack_unit || 'กล่อง';
+            const pref = (drug.default_dispense_mode || '').toLowerCase();
+            const prefTag = pref === 'pack' ? ' • ตั้งค่า: ยกกล่อง' : (pref === 'unit' ? ' • ตั้งค่า: หน่วยย่อย' : '');
             packHint.textContent = usesPack
-                ? `= ${formatQty(qty)} ${drug.unit} (1 ${pUnit} = ${formatQty(ps)} ${drug.unit})`
-                : `1 ${pUnit} = ${formatQty(ps)} ${drug.unit}`;
+                ? `= ${formatQty(qty)} ${drug.unit} (1 ${pUnit} = ${formatQty(ps)} ${drug.unit}${prefTag})`
+                : `1 ${pUnit} = ${formatQty(ps)} ${drug.unit}${prefTag}`;
             packHint.style.display = 'block';
         } else {
             packHint.style.display = 'none';
@@ -1353,7 +1369,15 @@ function openDispenseModalForDrug(drugOrId, channel = 'WEB_MANUAL', preselectLot
     if (ps > 1 && unitSel) {
         const pUnit = drug.pack_unit || 'กล่อง';
         unitSel.innerHTML = `<option value="pack">${escapeHtml(pUnit)}</option><option value="unit">${escapeHtml(drug.unit)}</option>`;
-        const defaultMode = (Number(drug.stock_qty || 0) >= ps) ? 'pack' : 'unit';
+        const pref = (drug.default_dispense_mode || '').toLowerCase();
+        let defaultMode = 'unit';
+        if (pref === 'pack') {
+            defaultMode = 'pack';
+        } else if (pref === 'unit') {
+            defaultMode = 'unit';
+        } else {
+            defaultMode = (Number(drug.stock_qty || 0) >= ps) ? 'pack' : 'unit';
+        }
         unitSel.value = defaultMode;
         unitSel.dataset.mode = defaultMode;
         unitSel.style.display = '';
@@ -6078,9 +6102,13 @@ function addToRxCart(drugId) {
         showToast(`ยา "${drug.name}" อยู่ในใบสั่งยาแล้ว`, 'info');
         return;
     } else {
+        const ps = dispensePackSize(drug);
+        const pref = (drug.default_dispense_mode || '').toLowerCase();
+        const defUnitMode = (ps > 1 && (pref === 'pack' || (pref !== 'unit' && curStock >= ps))) ? 'pack' : 'unit';
         rxCart.push({
             drug: drug,
             quantity: 1,
+            unitMode: defUnitMode,
             notes: ''
         });
         showToast(`เพิ่ม "${drug.name}" ลงในใบสั่งยาแล้ว`, 'success');
@@ -6104,6 +6132,28 @@ function removeFromRxCart(drugId) {
     }
 }
 
+function rxCartItemBaseQty(it) {
+    const ps = dispensePackSize(it.drug);
+    if (it.unitMode === 'pack' && ps > 1) {
+        return Math.round(Number(it.quantity || 0) * ps * 1000000) / 1000000;
+    }
+    return Number(it.quantity || 0);
+}
+
+function updateRxCartUnit(drugId, mode) {
+    const item = rxCart.find(it => Number(it.drug.id) === Number(drugId));
+    if (!item) return;
+    item.unitMode = mode === 'pack' ? 'pack' : 'unit';
+    const curStock = Number(item.drug.stock_qty || 0);
+    const baseQty = rxCartItemBaseQty(item);
+    if (baseQty > curStock) {
+        const ps = dispensePackSize(item.drug);
+        item.quantity = (item.unitMode === 'pack' && ps > 1) ? Math.max(0.01, Math.floor((curStock / ps) * 100) / 100) : curStock;
+    }
+    updateRxCartBadges();
+    renderRxCartModal();
+}
+
 function updateRxCartQty(drugId, newQty) {
     const item = rxCart.find(it => Number(it.drug.id) === Number(drugId));
     if (!item) return;
@@ -6120,9 +6170,13 @@ function updateRxCartQty(drugId, newQty) {
     }
 
     const curStock = Number(item.drug.stock_qty || 0);
-    if (qty > curStock) {
-        showToast(`จำนวน ${qty} เกินสต็อกที่มี (${curStock} ${item.drug.unit}) ปรับเป็น ${curStock}`, 'warning');
-        qty = curStock;
+    const ps = dispensePackSize(item.drug);
+    const isPack = item.unitMode === 'pack' && ps > 1;
+    const baseQty = isPack ? Math.round(qty * ps * 1000000) / 1000000 : qty;
+    if (baseQty > curStock) {
+        const maxInMode = isPack ? Math.floor((curStock / ps) * 10000) / 10000 : curStock;
+        showToast(`จำนวนเกินสต็อกที่มี (${curStock} ${item.drug.unit}) ปรับเป็น ${maxInMode}`, 'warning');
+        qty = maxInMode;
     }
 
     item.quantity = qty;
@@ -6156,8 +6210,8 @@ function clearRxCart() {
 
 function updateRxCartBadges() {
     const count = rxCart.length;
-    const totalQty = rxCart.reduce((sum, it) => sum + it.quantity, 0);
-    const totalPrice = rxCart.reduce((sum, it) => sum + (it.quantity * Number(it.drug.price || 0)), 0);
+    const totalQty = rxCart.reduce((sum, it) => sum + rxCartItemBaseQty(it), 0);
+    const totalPrice = rxCart.reduce((sum, it) => sum + (rxCartItemBaseQty(it) * Number(it.drug.price || 0)), 0);
 
     // Header badge
     const headerBadge = document.getElementById('rxCartBadge');
@@ -6201,8 +6255,8 @@ function renderRxCartModal() {
     if (!container) return;
 
     const count = rxCart.length;
-    const totalQty = rxCart.reduce((sum, it) => sum + it.quantity, 0);
-    const totalPrice = rxCart.reduce((sum, it) => sum + (it.quantity * Number(it.drug.price || 0)), 0);
+    const totalQty = rxCart.reduce((sum, it) => sum + rxCartItemBaseQty(it), 0);
+    const totalPrice = rxCart.reduce((sum, it) => sum + (rxCartItemBaseQty(it) * Number(it.drug.price || 0)), 0);
 
     if (countEl) countEl.textContent = count;
     if (kindsEl) kindsEl.textContent = `${count} รายการ`;
@@ -6233,9 +6287,14 @@ function renderRxCartModal() {
     container.innerHTML = rxCart.map((it, idx) => {
         const d = it.drug;
         const curStock = Number(d.stock_qty || 0);
+        const ps = dispensePackSize(d);
+        const isPack = it.unitMode === 'pack' && ps > 1;
+        const baseQty = rxCartItemBaseQty(it);
+        const maxInMode = isPack ? Math.floor((curStock / ps) * 10000) / 10000 : curStock;
         const price = Number(d.price || 0);
-        const subtotal = it.quantity * price;
-        const isHighQty = (it.quantity >= 100) || (curStock > 0 && it.quantity >= curStock * 0.5);
+        const subtotal = baseQty * price;
+        const isHighQty = (baseQty >= 100) || (curStock > 0 && baseQty >= curStock * 0.5);
+        const pUnit = d.pack_unit || 'กล่อง';
 
         return `
             <div class="rx-cart-item-row" id="rx-cart-row-${d.id}">
@@ -6246,12 +6305,11 @@ function renderRxCartModal() {
                     <div class="rx-item-name" style="font-weight: 700; font-size: 0.9rem; color: var(--text-primary); text-overflow: ellipsis; overflow: hidden; white-space: nowrap;">
                         ${escapeHtml(d.name)}
                     </div>
-                    <div class="rx-item-meta" style="display: flex; gap: 0.5rem; align-items: center; font-size: 0.75rem; color: var(--text-muted); margin-top: 2px;">
+                    <div class="rx-item-meta" style="display: flex; gap: 0.5rem; align-items: center; font-size: 0.75rem; color: var(--text-muted); margin-top: 2px; flex-wrap: wrap;">
                         <span class="rx-item-code" style="font-family: var(--font-mono);">${escapeHtml(d.code)}</span>
                         <span>•</span>
                         <span>คงเหลือ: <strong style="color: #059669;">${curStock} ${escapeHtml(d.unit)}</strong></span>
-                        <span>•</span>
-                        <span>฿${price.toFixed(2)}/${escapeHtml(d.unit)}</span>
+                        ${isPack ? `<span>•</span><span style="color: var(--accent-strong); font-weight: 600;">= ${formatQty(baseQty)} ${escapeHtml(d.unit)}</span>` : ''}
                     </div>
                     ${isHighQty ? `
                         <div class="rx-item-warning" style="margin-top: 4px; font-size: 0.7rem; color: #D97706; font-weight: 600; display: flex; align-items: center; gap: 0.3rem;">
@@ -6259,16 +6317,22 @@ function renderRxCartModal() {
                         </div>
                     ` : ''}
                 </div>
-                <div class="rx-col-stepper">
+                <div class="rx-col-stepper" style="display: flex; align-items: center; gap: 0.35rem;">
                     <div class="rx-qty-stepper">
                         <button type="button" class="rx-qty-btn" onclick="updateRxCartQty(${d.id}, ${it.quantity - 1})" title="ลดจำนวน">
                             <i class="fas fa-minus" style="font-size: 0.7rem;"></i>
                         </button>
-                        <input type="number" class="rx-qty-input" value="${it.quantity}" min="0.001" step="any" max="${curStock}" onchange="updateRxCartQty(${d.id}, this.value)">
+                        <input type="number" class="rx-qty-input" value="${it.quantity}" min="0.001" step="any" max="${maxInMode}" onchange="updateRxCartQty(${d.id}, this.value)">
                         <button type="button" class="rx-qty-btn" onclick="updateRxCartQty(${d.id}, ${it.quantity + 1})" title="เพิ่มจำนวน">
                             <i class="fas fa-plus" style="font-size: 0.7rem;"></i>
                         </button>
                     </div>
+                    ${ps > 1 ? `
+                        <select class="form-select" style="width: 78px; height: 32px; padding: 0 0.35rem; font-size: 0.75rem;" onchange="updateRxCartUnit(${d.id}, this.value)">
+                            <option value="pack" ${isPack ? 'selected' : ''}>${escapeHtml(pUnit)}</option>
+                            <option value="unit" ${!isPack ? 'selected' : ''}>${escapeHtml(d.unit)}</option>
+                        </select>
+                    ` : `<span style="font-size: 0.75rem; color: var(--text-muted);">${escapeHtml(d.unit)}</span>`}
                 </div>
                 <div class="rx-col-subtotal" style="text-align: right;">
                     <div class="rx-item-subtotal-val" style="font-family: var(--font-mono); font-weight: 800; font-size: 0.95rem; color: #059669;">
@@ -6342,11 +6406,18 @@ async function submitRxBatchDispense() {
 
     try {
         const payload = {
-            items: rxCart.map(it => ({
-                drug_id: it.drug.id,
-                quantity: it.quantity,
-                notes: it.notes
-            })),
+            items: rxCart.map(it => {
+                const ps = dispensePackSize(it.drug);
+                const isPack = it.unitMode === 'pack' && ps > 1;
+                const baseQty = rxCartItemBaseQty(it);
+                const pUnit = it.drug.pack_unit || 'กล่อง';
+                const noteTxt = isPack ? `${it.notes || ''} [จ่าย ${it.quantity} ${pUnit}]`.trim() : it.notes;
+                return {
+                    drug_id: it.drug.id,
+                    quantity: baseQty,
+                    notes: noteTxt
+                };
+            }),
             patient_name: patientName,
             requester_dept: dept,
             dispensed_by: dispenser,

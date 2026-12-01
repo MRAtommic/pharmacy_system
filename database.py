@@ -81,7 +81,7 @@ def init_db():
             pass
 
         # Migration: packaging (e.g. "10x10"), units per pack (100 tablets per box) and the pack's name
-        for col, col_type in [("packaging", "TEXT DEFAULT ''"), ("pack_size", "REAL"), ("pack_unit", "TEXT DEFAULT 'กล่อง'"), ("opening_fiscal_year", "TEXT DEFAULT ''")]:
+        for col, col_type in [("packaging", "TEXT DEFAULT ''"), ("pack_size", "REAL"), ("pack_unit", "TEXT DEFAULT 'กล่อง'"), ("opening_fiscal_year", "TEXT DEFAULT ''"), ("default_dispense_mode", "TEXT DEFAULT ''")]:
             try:
                 conn.execute(f"ALTER TABLE drugs ADD COLUMN {col} {col_type}")
             except sqlite3.OperationalError:
@@ -967,8 +967,8 @@ def add_drug(data):
                 code, name, generic_name, category, dosage_form, strength,
                 stock_qty, unit, min_threshold, price, cost, expiry_date,
                 lot_number, location, image_url, qr_payload, instructions, created_at, updated_at,
-                packaging, pack_size, pack_unit, opening_fiscal_year
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                packaging, pack_size, pack_unit, opening_fiscal_year, default_dispense_mode
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             code,
             data.get("name", "").strip(),
@@ -992,7 +992,8 @@ def add_drug(data):
             (data.get("packaging") or "").strip(),
             _norm_pack_size(data.get("pack_size")),
             (data.get("pack_unit") or "กล่อง").strip() or "กล่อง",
-            str(data.get("opening_fiscal_year") or "").strip()
+            str(data.get("opening_fiscal_year") or "").strip(),
+            str(data.get("default_dispense_mode") or "").strip().lower()
         ))
         drug_id = cursor.lastrowid
 
@@ -1105,6 +1106,9 @@ def update_drug(drug_id, data):
             pack_updates["pack_unit"] = (data.get("pack_unit") or "กล่อง").strip() or "กล่อง"
         if "opening_fiscal_year" in data:
             pack_updates["opening_fiscal_year"] = str(data.get("opening_fiscal_year") or "").strip()
+        if "default_dispense_mode" in data:
+            dm = str(data.get("default_dispense_mode") or "").strip().lower()
+            pack_updates["default_dispense_mode"] = dm if dm in ("pack", "unit") else ""
         if pack_updates:
             # the keys above are fixed column names, never user input
             cur.execute(f"UPDATE drugs SET {', '.join(k + ' = ?' for k in pack_updates)} WHERE id = ?",
@@ -3000,10 +3004,11 @@ def get_stock_card_data(drug_id: int, start_date: str = None, end_date: str = No
     pack_note = ""
     base_unit = (drug.get("unit") or "หน่วย").strip() or "หน่วย"
     req_mode = str(unit_mode or "auto").lower()
+    pref_mode = str(drug.get("default_dispense_mode") or "").strip().lower()
     if pack_size and pack_size > 1:
         if req_mode == "pack":
             use_pack = True
-        elif req_mode == "unit":
+        elif req_mode == "unit" or (req_mode == "auto" and pref_mode == "unit"):
             use_pack = False
         else:
             def _is_whole_pack(val):
