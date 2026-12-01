@@ -2291,7 +2291,9 @@
                     <label class="form-label">ช่องทางตัดสต็อก:</label>
                     <select id="reqChannelFilter" class="form-select">
                         <option value="all">ทุกช่องทาง (Web, LINE, Scanner)</option>
-                        <option value="WEB">เฉพาะหน้าเคาน์เตอร์เว็บ</option>
+                        <option value="WEB">เฉพาะหน้าเว็บ (ทั้งหมด)</option>
+                        <option value="WEB_RX_CART">เฉพาะใบสั่งยา (Rx Cart)</option>
+                        <option value="WEB_MANUAL">เฉพาะตัดจ่ายเดี่ยว</option>
                         <option value="LINE">เฉพาะ LINE</option>
                         <option value="QR_SCAN">เฉพาะเครื่องสแกนบาร์โค้ด</option>
                     </select>
@@ -2450,9 +2452,9 @@
 
     <!-- App Script with Cache Busting -->
     <script>
-        window.PHARMACY_BASE = "{{ base_prefix | default('') }}";
-        window.CURRENT_USER_NAME = "{{ (current_user.name or current_user.email or '') | e }}";
-        window.CURRENT_USER_EMAIL = "{{ (current_user.email or '') | e }}";
+        window.PHARMACY_BASE = {{ (base_prefix | default('')) | tojson }};
+        window.CURRENT_USER_NAME = {{ (current_user.name or current_user.email or '') | tojson }};
+        window.CURRENT_USER_EMAIL = {{ (current_user.email or '') | tojson }};
     </script>
     <script src="{{ base_prefix | default('') }}/static/js/app.js?v=76.0"></script>
 </body>

@@ -391,10 +391,27 @@
 </div>
 
 <script>
+    (function() {
+        const nextParam = new URLSearchParams(window.location.search).get('next') || '';
+        const googleBtn = document.getElementById('btnGoogleLogin');
+        if (googleBtn && nextParam) {
+            googleBtn.href = '/api/auth/google/user-login?next=' + encodeURIComponent(nextParam);
+        }
+        window.addEventListener('pageshow', function() {
+            if (googleBtn) {
+                googleBtn.style.opacity = '';
+                googleBtn.style.pointerEvents = '';
+                const span = googleBtn.querySelector('span');
+                if (span) span.textContent = 'ลงชื่อเข้าใช้ด้วย Google';
+            }
+        });
+    })();
+
     document.getElementById('btnGoogleLogin').addEventListener('click', function() {
-        this.innerHTML = '<i class="fas fa-circle-notch fa-spin" style="font-size:1.05rem;"></i><span>กำลังเชื่อมต่อไปยัง Google...</span>';
         this.style.opacity = '0.85';
         this.style.pointerEvents = 'none';
+        const span = this.querySelector('span');
+        if (span) span.textContent = 'กำลังเชื่อมต่อไปยัง Google...';
     });
 
     function handlePasscodeLogin(e) {
@@ -402,6 +419,7 @@
         const code = document.getElementById('inputPasscode').value.trim();
         const errEl = document.getElementById('passcodeError');
         const btn = document.getElementById('btnSubmitPasscode');
+        const nextParam = new URLSearchParams(window.location.search).get('next') || '/';
         if (!code) return;
         errEl.style.display = 'none';
         btn.disabled = true;
@@ -410,12 +428,13 @@
         fetch('/api/auth/passcode', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ passcode: code })
+            body: JSON.stringify({ passcode: code, next: nextParam })
         })
         .then(res => res.json())
         .then(data => {
             if (data.ok && data.redirect) {
-                window.location.href = data.redirect;
+                const target = (nextParam && nextParam.startsWith('/') && !nextParam.startsWith('//')) ? nextParam : data.redirect;
+                window.location.href = target;
             } else {
                 errEl.innerText = data.error || 'รหัสผ่านไม่ถูกต้อง';
                 errEl.style.display = 'block';

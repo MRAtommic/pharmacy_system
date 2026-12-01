@@ -7,6 +7,7 @@ import sys
 import os
 import re
 import json
+import math
 import sqlite3
 import logging
 import secrets
@@ -22,6 +23,21 @@ import database
 from google_sync import google_sync
 from line_service import line_bot
 from ocr_service import parse_drug_from_image
+
+BASE_DIR = Path(__file__).parent
+
+def _now_bkk():
+    return datetime.now(database.BANGKOK_TZ)
+
+def _json_dict():
+    d = request.get_json(silent=True)
+    return d if isinstance(d, dict) else {}
+
+def _is_finite_num(val):
+    try:
+        return math.isfinite(float(val))
+    except (TypeError, ValueError):
+        return False
 
 # Safe UTF-8 on Windows
 if hasattr(sys.stdout, 'reconfigure'):
@@ -132,11 +148,19 @@ def login_required(f):
                 session['user_email'] = 'admin@pharmacore.clinic'
                 session['user_name'] = 'ผู้ดูแลระบบคลังยา (Admin)'
                 session['user_picture'] = '/static/uploads/drugs/app_icon_192.png'
+                audit('LOGIN_PASSCODE', 'auth', '', 'admin@pharmacore.clinic', f'เข้าสู่ระบบด้วย Passcode ผ่านลิงก์ | IP: {_client_ip()}')
         if not session.get('user_email'):
-            if request.path.startswith('/api/') and '/requisition' not in request.path:
+            is_browser_download = (
+                request.path.startswith('/api/auth/google/login')
+                or request.path.startswith('/api/export/')
+                or '/export-excel' in request.path
+                or request.path.startswith('/api/system/backup/download/')
+                or '/requisition' in request.path
+            )
+            if request.path.startswith('/api/') and not is_browser_download:
                 return jsonify({"ok": False, "error": "กรุณาล็อกอินก่อนใช้งาน", "login_required": True}), 401
             next_target = request.full_path if request.query_string else request.path
-            return redirect(f'/login?next={next_target}')
+            return redirect('/login?' + urllib.parse.urlencode({'next': next_target}))
         return f(*args, **kwargs)
     return decorated
 
@@ -151,7 +175,7 @@ def current_user() -> dict:
 def audit(action: str, target_type: str = '', target_id='', target_name: str = '', detail: str = ''):
     """Helper to write audit log with current user & request IP."""
     u = current_user()
-    ip = request.headers.get('X-Forwarded-For', request.remote_addr or '')
+    ip = _client_ip()
     database.log_audit_action(
         user_email=u['email'] or 'anonymous',
         user_name=u['name'] or '',
@@ -283,7 +307,7 @@ def stock_card_view():
     except (ValueError, TypeError):
         selected_drug_id = drugs[0]["id"] if drugs else None
 
-    now = datetime.now()
+    now = _now_bkk()
     fy_start_year = now.year if now.month >= 10 else now.year - 1
     default_start = database.normalize_ymd(request.args.get("start_date")) or f"{fy_start_year}-10-01"
     default_end = database.normalize_ymd(request.args.get("end_date")) or now.strftime("%Y-%m-%d")
@@ -436,7 +460,8 @@ def export_stock_card_excel():
     drug = data["drug"]
     param_fy = (request.args.get("fiscal_year") or "").strip()
     drug_fy = (drug.get("opening_fiscal_year") or "").strip() if drug else ""
-    fiscal_year_text = param_fy or drug_fy or str(fiscal_year_be(start_date) - 1)
+    norm_start = data.get("start_date") or database.normalize_ymd(start_date)
+    fiscal_year_text = param_fy or drug_fy or str(fiscal_year_be(norm_start) - 1)
     transactions = data.get("transactions", [])
     
     import openpyxl
@@ -599,7 +624,7 @@ def export_stock_card_excel():
     _save_workbook_safe(wb, output)
     output.seek(0)
 
-    filename = f"stock_card_{drug.get('code', 'drug')}_{datetime.now().strftime('%Y%m%d')}.xlsx"
+    filename = f"stock_card_{drug.get('code', 'drug')}_{_now_bkk().strftime('%Y%m%d')}.xlsx"
     return send_file(
         output,
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -611,7 +636,7 @@ def export_stock_card_excel():
 @login_required
 def daily_requisition_view():
     u = current_user()
-    now_dt = datetime.now()
+    now_dt = _now_bkk()
     default_date = database.normalize_ymd(request.args.get("date")) or now_dt.strftime("%Y-%m-%d")
 
     data = database.get_daily_requisition_data(default_date)
@@ -1057,7 +1082,7 @@ def trigger_bg_sheet_sync():
 @app.route("/api/drugs", methods=["POST"])
 @login_required
 def create_drug():
-    data = request.json or {}
+    data = _json_dict()
     name = (data.get("name") or "").strip()
     if not name:
         return jsonify({"ok": False, "error": "กรุณาระบุชื่อยา"}), 400
@@ -1065,9 +1090,15 @@ def create_drug():
     pack_size = database._norm_pack_size(data.get("pack_size"))
     if pack_size and str(data.get("stock_input_unit") or "").lower() == "pack":
         try:
-            data["stock_qty"] = round(float(data.get("stock_qty") or 0) * pack_size, 6)
+            sq_pack = float(data.get("stock_qty") or 0)
+            if not math.isfinite(sq_pack) or sq_pack < 0:
+                return jsonify({"ok": False, "error": "จำนวนสต็อกต้องเป็นตัวเลขที่ไม่ติดลบ"}), 400
+            data["stock_qty"] = round(sq_pack * pack_size, 6)
         except (TypeError, ValueError):
             return jsonify({"ok": False, "error": "จำนวนสต็อกต้องเป็นตัวเลข"}), 400
+    elif "stock_qty" in data and data.get("stock_qty") not in (None, ""):
+        if not _is_finite_num(data.get("stock_qty")) or float(data.get("stock_qty")) < 0:
+            return jsonify({"ok": False, "error": "จำนวนสต็อกต้องเป็นตัวเลขที่ไม่ติดลบ"}), 400
 
     u = current_user()
     if data.get("received_date") and not data.get("received_by"):
@@ -1103,7 +1134,7 @@ def create_drug():
 @app.route("/api/drugs/<int:drug_id>", methods=["PUT"])
 @login_required
 def edit_drug(drug_id):
-    data = request.json or {}
+    data = _json_dict()
     current = database.get_drug_by_id(drug_id)
     if not current:
         return jsonify({"ok": False, "error": "ไม่พบข้อมูลยาที่ต้องการแก้ไข"}), 404
@@ -1114,7 +1145,7 @@ def edit_drug(drug_id):
             sq = float(data["stock_qty"])
         except (ValueError, TypeError):
             return jsonify({"ok": False, "error": "จำนวนสต็อกต้องเป็นตัวเลข"}), 400
-        if sq < 0:
+        if not math.isfinite(sq) or sq < 0:
             return jsonify({"ok": False, "error": "จำนวนสต็อกต้องไม่ติดลบ"}), 400
         if abs(sq - float(current.get("stock_qty") or 0)) > 1e-9:
             new_stock_target = sq
@@ -1146,7 +1177,9 @@ def edit_drug(drug_id):
 @login_required
 def remove_drug(drug_id):
     drug = database.get_drug_by_id(drug_id)
-    drug_name = drug.get('name','') if drug else ''
+    if not drug:
+        return jsonify({"ok": False, "error": "ไม่พบข้อมูลยาที่ต้องการลบ"}), 404
+    drug_name = drug.get('name', '')
     database.delete_drug(drug_id)
     audit('DELETE_DRUG', 'drug', drug_id, drug_name, 'ลบรายการยาออกจากคลัง')
     trigger_bg_sheet_sync()
@@ -1156,7 +1189,7 @@ def remove_drug(drug_id):
 @app.route("/api/drugs/<int:drug_id>/opening-balance", methods=["POST"])
 @login_required
 def set_opening_balance_endpoint(drug_id):
-    data = request.get_json(silent=True) or {}
+    data = _json_dict()
     qty = data.get("opening_balance")
     if qty is None or qty == "":
         return jsonify({"ok": False, "error": "กรุณาระบุจำนวนยอดยกมา"}), 400
@@ -1164,6 +1197,8 @@ def set_opening_balance_endpoint(drug_id):
         qty_val = float(qty)
     except (TypeError, ValueError):
         return jsonify({"ok": False, "error": "จำนวนยอดยกมาต้องเป็นตัวเลข"}), 400
+    if not math.isfinite(qty_val) or qty_val < 0:
+        return jsonify({"ok": False, "error": "จำนวนยอดยกมาต้องไม่ติดลบ"}), 400
 
     if str(data.get("input_unit") or "").lower() == "pack":
         drug_row = database.get_drug_by_id(drug_id)
@@ -1244,10 +1279,12 @@ def api_update_category(cat_id):
 @login_required
 def api_delete_category(cat_id):
     fallback = request.args.get("fallback", "ทั่วไป")
+    cats = database.get_categories()
+    cat_name = next((c["name"] for c in cats if c.get("id") == cat_id), str(cat_id))
     ok, msg = database.delete_category(cat_id, fallback)
     if not ok:
         return jsonify({"ok": False, "error": msg}), 400
-    audit('DELETE_CATEGORY', 'category', str(cat_id), str(cat_id), f'ลบหมวดหมู่ยา (ย้ายยาไป {fallback})')
+    audit('DELETE_CATEGORY', 'category', str(cat_id), cat_name, f'ลบหมวดหมู่ยา: {cat_name} (ย้ายยาไป {fallback})')
     return jsonify({"ok": True, "message": msg})
 
 # ─────────────────────────────────────────────────────────────
@@ -1278,11 +1315,12 @@ def dispense_stock():
     Deduct stock via Web UI (Manual or QR Scan).
     Payload: {drug_id: int, quantity: int, channel: str, dispensed_by: str, patient_name: str, notes: str}
     """
-    data = request.json or {}
+    data = _json_dict()
     drug_id = data.get("drug_id")
+    raw_q = data.get("quantity")
     try:
-        q_val = float(data.get("quantity") or 1)
-        if q_val <= 0:
+        q_val = float(1 if raw_q is None else raw_q)
+        if not math.isfinite(q_val) or q_val <= 0:
             return jsonify({"ok": False, "error": "จำนวนที่ตัดต้องมากกว่า 0"}), 400
         quantity = int(q_val) if q_val.is_integer() else q_val
     except (ValueError, TypeError):
@@ -1307,7 +1345,8 @@ def dispense_stock():
         return jsonify({"ok": False, "error": "กรุณาระบุรหัสยาที่ต้องการตัดสต็อก"}), 400
 
     if str(data.get("input_unit") or "").lower() == "pack":
-        drug_row = database.get_drug_by_id(int(drug_id)) if str(drug_id).isdigit() else None
+        drug_row = (database.get_drug_by_id(int(drug_id)) if str(drug_id).isdigit()
+                    else database.get_drug_by_code(str(drug_id).strip()))
         pack_size = (drug_row or {}).get("pack_size") or 0
         if not pack_size or pack_size <= 1:
             return jsonify({"ok": False, "error": "ยานี้ยังไม่ได้ตั้ง 'จำนวนต่อกล่อง' จึงตัดจ่ายเป็นกล่องไม่ได้"}), 400
@@ -1383,7 +1422,7 @@ def batch_dispense():
     Multi-Drug Rx Cart Batch Dispense:
     Atomically deducts multiple drugs for a patient in a single prescription batch.
     """
-    data = request.json or {}
+    data = _json_dict()
     items = data.get("items", [])
     if not items or not isinstance(items, list):
         return jsonify({"ok": False, "error": "กรุณาระบุรายการยาในใบสั่งยาอย่างน้อย 1 รายการ"}), 400
@@ -1397,9 +1436,37 @@ def batch_dispense():
     notes = _clean_text(data.get("notes"), 500)
     channel = _clean_channel(data.get("channel"), "WEB_RX_CART")
 
+    normalized_items = []
+    for idx, it in enumerate(items, start=1):
+        if not isinstance(it, dict):
+            return jsonify({"ok": False, "error": f"รายการที่ {idx}: รูปแบบข้อมูลไม่ถูกต้อง"}), 400
+        it_copy = dict(it)
+        try:
+            q_val = float(it_copy.get("quantity") or 0)
+            if not math.isfinite(q_val) or q_val <= 0:
+                return jsonify({"ok": False, "error": f"รายการที่ {idx}: จำนวนที่ตัดต้องมากกว่า 0"}), 400
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": f"รายการที่ {idx}: จำนวนที่ตัดต้องเป็นตัวเลขมากกว่า 0"}), 400
+        if str(it_copy.get("input_unit") or "").lower() == "pack":
+            d_ref = it_copy.get("drug_id") or it_copy.get("code") or it_copy.get("drug_code")
+            d_row = (database.get_drug_by_id(int(d_ref)) if str(d_ref or "").isdigit()
+                     else database.get_drug_by_code(str(d_ref or "").strip()))
+            ps = (d_row or {}).get("pack_size") or 0
+            if not ps or ps <= 1:
+                return jsonify({"ok": False, "error": f"รายการที่ {idx}: ยานี้ยังไม่ได้ตั้ง 'จำนวนต่อกล่อง' จึงตัดจ่ายเป็นกล่องไม่ได้"}), 400
+            pu = (d_row.get("pack_unit") or "กล่อง").strip() or "กล่อง"
+            it_note = _clean_text(it_copy.get("notes"), 500)
+            tag = f"[จ่าย {q_val:g} {pu}]"
+            if tag not in it_note:
+                it_note = (it_note + f" {tag}").strip()
+            it_copy["notes"] = it_note
+            q_base = round(q_val * ps, 6)
+            it_copy["quantity"] = int(q_base) if float(q_base).is_integer() else q_base
+        normalized_items.append(it_copy)
+
     created_at = data.get("created_at") or data.get("dispense_date")
     success, result = database.deduct_stock_batch(
-        items=items,
+        items=normalized_items,
         channel=channel,
         dispensed_by=dispensed_by,
         patient_name=patient_name,
@@ -1454,8 +1521,8 @@ def void_dispense(log_id):
     """
     Cancel/void a dispensing log, restore drug stock, and record audit trail.
     """
-    data = request.json or {}
-    reason = (data.get("reason") or "ยกเลิกรายการจ่ายโดยเจ้าหน้าที่").strip()
+    data = _json_dict()
+    reason = _clean_text(data.get("reason") or "ยกเลิกรายการจ่ายโดยเจ้าหน้าที่", 300) or "ยกเลิกรายการจ่ายโดยเจ้าหน้าที่"
 
     u = current_user()
     actor_email = u.get('email', '')
@@ -1505,15 +1572,24 @@ def get_single_dispense_log(log_id):
 @app.route("/api/dispense/logs/<int:log_id>", methods=["PUT"])
 @login_required
 def update_dispense_log(log_id):
-    data = request.json or {}
+    data = _json_dict()
+    qty_in = data.get("quantity")
+    if qty_in is not None:
+        if not _is_finite_num(qty_in):
+            return jsonify({"ok": False, "error": "จำนวนที่ตัดจ่ายต้องเป็นตัวเลขมากกว่า 0"}), 400
+    patient_in = _clean_text(data["patient_name"], 150) if data.get("patient_name") is not None else None
+    disp_in = _clean_text(data["dispensed_by"], 100) if data.get("dispensed_by") is not None else None
+    notes_in = _clean_text(data["notes"], 500) if data.get("notes") is not None else None
+    ch_in = _clean_channel(data["channel"], "WEB_MANUAL") if data.get("channel") is not None else None
+
     success, res = database.update_dispensing_log(
         log_id=log_id,
-        quantity=data.get("quantity"),
-        patient_name=data.get("patient_name"),
-        dispensed_by=data.get("dispensed_by"),
-        notes=data.get("notes"),
+        quantity=qty_in,
+        patient_name=patient_in,
+        dispensed_by=disp_in,
+        notes=notes_in,
         created_at=data.get("created_at"),
-        channel=data.get("channel")
+        channel=ch_in
     )
     if not success:
         return jsonify({"ok": False, "error": res}), 400
@@ -1532,7 +1608,7 @@ def update_dispense_log(log_id):
 @app.route("/api/stock-in", methods=["POST"])
 @login_required
 def stock_in_endpoint():
-    data = request.json or {}
+    data = _json_dict()
     drug_id = data.get("drug_id")
     drug_code = data.get("drug_code")
     target = drug_id or drug_code
@@ -1542,7 +1618,7 @@ def stock_in_endpoint():
 
     try:
         q_val = float(data.get("quantity") or 0)
-        if q_val <= 0:
+        if not math.isfinite(q_val) or q_val <= 0:
             return jsonify({"ok": False, "error": "จำนวนรับเข้าต้องมากกว่า 0"}), 400
         quantity = int(q_val) if q_val.is_integer() else q_val
     except (ValueError, TypeError):
@@ -1555,6 +1631,13 @@ def stock_in_endpoint():
 
     lot_number = (data.get("lot_number") or "").strip()
     cost_per_unit = data.get("cost_per_unit")
+    if cost_per_unit not in (None, ""):
+        try:
+            c_val = float(cost_per_unit)
+            if not math.isfinite(c_val) or c_val < 0:
+                return jsonify({"ok": False, "error": "ราคาทุนต้องเป็นตัวเลขที่ไม่ติดลบ"}), 400
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "ราคาทุนต้องเป็นตัวเลข"}), 400
     expiry_date = (data.get("expiry_date") or "").strip()
     supplier = (data.get("supplier") or "องค์การเภสัชกรรม (GPO)").strip()
     received_by = (data.get("received_by") or "").strip()
@@ -1573,10 +1656,7 @@ def stock_in_endpoint():
         quantity = round(float(quantity) * pack_size, 6)
         quantity = int(quantity) if float(quantity).is_integer() else quantity
         if cost_per_unit not in (None, ""):
-            try:
-                cost_per_unit = round(float(cost_per_unit) / pack_size, 6)   # cost was typed per pack
-            except (TypeError, ValueError):
-                return jsonify({"ok": False, "error": "ราคาทุนต้องเป็นตัวเลข"}), 400
+            cost_per_unit = round(float(cost_per_unit) / pack_size, 6)   # cost was typed per pack
 
     success, result = database.stock_in(
         drug_id_or_code=target,
@@ -1647,13 +1727,26 @@ def get_stock_in_endpoint(log_id):
 @app.route("/api/stock-in/<int:log_id>", methods=["PUT", "POST"])
 @login_required
 def update_stock_in_endpoint(log_id):
-    data = request.json or {}
-    rec_by = (data.get("received_by") or "").strip()
-    if not rec_by or rec_by in ("เภสัชกร/เจ้าหน้าที่", "เจ้าหน้าที่"):
-        rec_by = current_user().get('name') or current_user().get('email') or 'ผู้ดูแลระบบคลังยา (Admin)'
+    data = _json_dict()
+    if "received_by" in data and data.get("received_by") is not None:
+        rec_by = (data.get("received_by") or "").strip()
+        if not rec_by or rec_by in ("เภสัชกร/เจ้าหน้าที่", "เจ้าหน้าที่"):
+            rec_by = current_user().get('name') or current_user().get('email') or 'ผู้ดูแลระบบคลังยา (Admin)'
+    else:
+        rec_by = None
 
     quantity = data.get("quantity")
     cost_per_unit = data.get("cost_per_unit")
+    if quantity is not None and not _is_finite_num(quantity):
+        return jsonify({"ok": False, "error": "จำนวนรับเข้าต้องเป็นตัวเลข"}), 400
+    if cost_per_unit not in (None, ""):
+        try:
+            c_val = float(cost_per_unit)
+            if not math.isfinite(c_val) or c_val < 0:
+                return jsonify({"ok": False, "error": "ราคาทุนต้องเป็นตัวเลขที่ไม่ติดลบ"}), 400
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "ราคาทุนต้องเป็นตัวเลข"}), 400
+
     if str(data.get("input_unit") or "").lower() == "pack":
         existing_log = database.get_stock_in_log(log_id)
         if not existing_log:
@@ -1666,15 +1759,14 @@ def update_stock_in_endpoint(log_id):
         if quantity is not None:
             try:
                 q_pack = float(quantity)
+                if not math.isfinite(q_pack) or q_pack <= 0:
+                    return jsonify({"ok": False, "error": "จำนวนรับเข้าต้องมากกว่า 0"}), 400
                 q_base = round(q_pack * pack_size, 6)
                 quantity = int(q_base) if float(q_base).is_integer() else q_base
             except (TypeError, ValueError):
                 return jsonify({"ok": False, "error": "จำนวนรับเข้าต้องเป็นตัวเลข"}), 400
         if cost_per_unit not in (None, ""):
-            try:
-                cost_per_unit = round(float(cost_per_unit) / pack_size, 6)
-            except (TypeError, ValueError):
-                return jsonify({"ok": False, "error": "ราคาทุนต้องเป็นตัวเลข"}), 400
+            cost_per_unit = round(float(cost_per_unit) / pack_size, 6)
 
     success, result = database.update_stock_in_log(
         log_id,
@@ -1701,8 +1793,8 @@ def update_stock_in_endpoint(log_id):
 @app.route("/api/stock-in/<int:log_id>/delete", methods=["POST", "DELETE"])
 @login_required
 def void_stock_in_endpoint(log_id):
-    data = request.json or {}
-    reason = (data.get("reason") or "ยกเลิกรายการรับเข้าโดยเจ้าหน้าที่").strip()
+    data = _json_dict()
+    reason = _clean_text(data.get("reason") or "ยกเลิกรายการรับเข้าโดยเจ้าหน้าที่", 300) or "ยกเลิกรายการรับเข้าโดยเจ้าหน้าที่"
 
     u = current_user()
     actor_email = u.get('email', '')
@@ -1750,7 +1842,7 @@ def get_google_config():
 @app.route("/api/google/config", methods=["POST"])
 @login_required
 def update_google_config():
-    data = request.json or {}
+    data = _json_dict()
     sheet_input = data.get("spreadsheet_id")
     drive_input = data.get("drive_folder_id")
     sa_input = data.get("service_account_json")
@@ -1763,6 +1855,7 @@ def update_google_config():
         except Exception as e:
             logger.warning(f"Sync after config update error: {e}")
 
+    audit('UPDATE_GOOGLE_CONFIG', 'google', '', info.get('spreadsheet_id', ''), f"Connected: {bool(info.get('is_connected'))}")
     return jsonify({"ok": True, "config": info, "message": "อัปเดตการเชื่อมต่อ Google Drive & Sheets เรียบร้อยแล้ว"})
 
 @app.route("/api/google/auto-create-sheet", methods=["POST"])
@@ -1777,12 +1870,14 @@ def auto_create_google_sheet():
     except Exception:
         pass
 
+    audit('AUTO_CREATE_GOOGLE_SHEET', 'google', sheet_id or '', sheet_id or '', 'สร้าง Google Sheet อัตโนมัติ')
     return jsonify({"ok": True, "config": google_sync.get_connection_info(), "message": "สร้าง Google Sheet สำหรับคลังยาสำเร็จแล้ว"})
 
 @app.route("/api/google/disconnect", methods=["POST"])
 @login_required
 def disconnect_google_endpoint():
     google_sync.disconnect_google()
+    audit('DISCONNECT_GOOGLE', 'google', '', '', 'ตัดการเชื่อมต่อ Google Workspace')
     return jsonify({"ok": True, "message": "ตัดการเชื่อมต่อ Google สำเร็จแล้ว"})
 
 # ─────────────────────────────────────────────────────────────
@@ -1927,7 +2022,7 @@ def _finish_user_login(code, redirect_uri, next_url):
         session['user_picture'] = picture
 
         # Write login audit log
-        ip = request.headers.get('X-Forwarded-For', request.remote_addr or '')
+        ip = _client_ip()
         database.log_audit_action(
             user_email=email,
             user_name=name,
@@ -2118,8 +2213,13 @@ def trigger_sheet_sync():
     drugs = database.get_all_drugs()
     success1, msg1 = google_sync.sync_all_drugs_to_sheet(drugs)
     success2, msg2 = google_sync.sync_all_dispensing_logs()
+    ok_all = bool(success1 and success2)
+    audit('SYNC_GOOGLE_SHEET', 'google', '', '', f"ok={ok_all}")
+    if not ok_all:
+        err_msg = msg1 if not success1 else msg2
+        return jsonify({"ok": False, "error": err_msg or "ซิงค์ Google Sheets ไม่สำเร็จ"}), 400
     return jsonify({
-        "ok": success1 and success2,
+        "ok": True,
         "message": "ซิงค์ข้อมูลทั้งคลังยาและประวัติการตัดสต็อกขึ้น Google Sheets เรียบร้อยแล้ว"
     })
 
@@ -2159,7 +2259,7 @@ def export_inventory_excel():
     # ── Title row ──
     ws.merge_cells("A1:M1")
     title_cell = ws["A1"]
-    title_cell.value = f"รายงานคลังยา — PharmaCore  (ส่งออก {datetime.now().strftime('%d/%m/%Y %H:%M')})"
+    title_cell.value = f"รายงานคลังยา — PharmaCore  (ส่งออก {_now_bkk().strftime('%d/%m/%Y %H:%M')})"
     title_cell.font  = Font(name="Calibri", bold=True, color="1E3A5F", size=14)
     title_cell.alignment = left
     ws.row_dimensions[1].height = 26
@@ -2182,7 +2282,8 @@ def export_inventory_excel():
 
     # ── Data rows ──
     for row_num, d in enumerate(drugs, start=1):
-        is_low = (d.get("stock_qty", 0) or 0) <= (d.get("min_threshold", 10) or 10)
+        min_th = d["min_threshold"] if d.get("min_threshold") is not None else 10
+        is_low = (d.get("stock_qty", 0) or 0) <= min_th
         row_data = [
             row_num,
             d.get("code", ""),
@@ -2192,7 +2293,7 @@ def export_inventory_excel():
             d.get("dosage_form") or "",
             d.get("stock_qty", 0),
             d.get("unit", ""),
-            d.get("min_threshold", 10),
+            min_th,
             d.get("price") or 0,
             d.get("lot_number") or "",
             d.get("expiry_date") or "",
@@ -2221,7 +2322,7 @@ def export_inventory_excel():
     buf = BytesIO()
     _save_workbook_safe(wb, buf)
     xlsx_bytes = buf.getvalue()
-    filename = f"pharmacore_inventory_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+    filename = f"pharmacore_inventory_{_now_bkk().strftime('%Y%m%d_%H%M')}.xlsx"
     resp = make_response(xlsx_bytes)
     resp.headers["Content-Type"] = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
@@ -2246,7 +2347,7 @@ def export_logs_excel():
     channel_filter = request.args.get("channel")
     include_voided = request.args.get("include_voided") == "1"
     logs = database.get_dispensing_logs(
-        limit=10000,
+        limit=100000,
         date_filter=date_filter,
         channel_filter=channel_filter,
         start_date=start_date,
@@ -2371,6 +2472,8 @@ def format_thai_date_full(dt_str):
     try:
         parts = dt_str.split(' ')[0].split('-')
         y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
+        if y > 2400:
+            y -= 543
         thai_year = y + 543
         return f"{d} {THAI_MONTHS_FULL[m]} พ.ศ. {thai_year}"
     except Exception:
@@ -2382,6 +2485,8 @@ def format_thai_date_short(dt_str):
     try:
         parts = dt_str.split(' ')[0].split('-')
         y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
+        if y > 2400:
+            y -= 543
         thai_year = (y + 543) % 100
         return f"{d:02d}/{m:02d}/{thai_year:02d}"
     except Exception:
@@ -2519,7 +2624,7 @@ def view_single_requisition(log_id):
     time_str = created_at.split(" ")[1] if " " in created_at else ""
     date_str = created_at.split(" ")[0] if " " in created_at else ""
 
-    clean_date = date_str.replace("-", "") or datetime.now().strftime("%Y%m%d")
+    clean_date = date_str.replace("-", "") or _now_bkk().strftime("%Y%m%d")
     requisition_no = f"REQ-{clean_date}-{log['id']:04d}"
 
     channel_raw = log.get("channel", "WEB_MANUAL")
@@ -2529,6 +2634,8 @@ def view_single_requisition(log_id):
         "BARCODE_SCAN": "สแกนเนอร์บาร์โค้ด",
         "LINE_TEXT": "ระบบสั่งการผ่าน LINE Bot (ข้อความ)",
         "LINE_OCR": "ระบบสั่งการผ่าน LINE Bot (รูปภาพ/OCR)",
+        "LINE_OCR_TEXT": "ระบบสั่งการผ่าน LINE Bot (อ่านฉลาก OCR)",
+        "LINE_BARCODE_OR_QR": "ระบบสั่งการผ่าน LINE Bot (บาร์โค้ด/QR)",
     }
     channel_label = channel_map.get(str(channel_raw).upper(), str(channel_raw))
 
@@ -2543,24 +2650,12 @@ def view_single_requisition(log_id):
     patient_name = patient_raw if patient_raw and patient_raw != "-" else "-"
     requester_dept = "หน่วยบริการตรวจรักษา / หอผู้ป่วย"
 
-    qty_val = float(log.get("quantity", 0) or 0)
-    qty = int(qty_val) if qty_val.is_integer() else qty_val
-    unit = log.get("unit", "หน่วย")
-    qty_thai = number_to_thai_text(qty) + f" {unit}ถ้วน"
+    _t = _requisition_totals([log])
+    total_qty, primary_unit, qty_thai = _t["total_qty"], _t["primary_unit"], _t["total_qty_thai"]
+    total_price, total_price_formatted, total_price_thai = _t["total_price"], _t["total_price_formatted"], _t["total_price_thai"]
+    qty_units, active_count = _t["qty_units"], _t["active_count"]
 
-    # Price calculations
-    price = float(log.get("price") or 0.0)
-    subtotal = qty * price
-    log["price_val"] = price
-    log["price_formatted"] = f"{price:,.2f}"
-    log["subtotal_val"] = subtotal
-    log["subtotal_formatted"] = f"{subtotal:,.2f}"
-
-    total_price = subtotal
-    total_price_formatted = f"{total_price:,.2f}"
-    total_price_thai = thai_baht_text(total_price)
-
-    print_datetime = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    print_datetime = _now_bkk().strftime("%d/%m/%Y %H:%M:%S")
     ref_code = secrets.token_hex(4).upper()
 
     return render_template(
@@ -2579,11 +2674,11 @@ def view_single_requisition(log_id):
         requester_name=patient_name if patient_name != "-" else "",
         requester_position="ผู้ขอเบิก / ผู้รับมอบ",
         items=[log],
-        total_qty=qty,
-        primary_unit=unit,
+        total_qty=total_qty,
+        primary_unit=primary_unit,
         total_qty_thai=qty_thai,
-        qty_units=[(unit, qty)],
-        active_count=0 if log.get("is_voided") else 1,
+        qty_units=qty_units,
+        active_count=active_count,
         total_price=total_price,
         total_price_formatted=total_price_formatted,
         total_price_thai=total_price_thai,
@@ -2617,22 +2712,26 @@ def view_batch_requisition():
     if not logs:
         return "ไม่พบข้อมูลรายการเบิกจ่ายตามเงื่อนไขที่เลือก (หรือรายการทั้งหมดถูกยกเลิกแล้ว)", 404
 
-    if start_date and end_date:
-        thai_date = f"{format_thai_date_full(start_date)} ถึง {format_thai_date_full(end_date)}"
-        batch_code = f"{start_date.replace('-','')}_{end_date.replace('-','')}"
-    elif start_date:
-        thai_date = f"ตั้งแต่ {format_thai_date_full(start_date)}"
-        batch_code = f"from_{start_date.replace('-','')}"
-    elif end_date:
-        thai_date = f"ถึงวันที่ {format_thai_date_full(end_date)}"
-        batch_code = f"until_{end_date.replace('-','')}"
-    elif date_filter:
-        thai_date = format_thai_date_full(date_filter)
-        batch_code = date_filter.replace("-", "")
+    norm_s = database.normalize_ymd(start_date) or start_date
+    norm_e = database.normalize_ymd(end_date) or end_date
+    norm_d = database.normalize_ymd(date_filter) or date_filter
+
+    if norm_s and norm_e:
+        thai_date = f"{format_thai_date_full(norm_s)} ถึง {format_thai_date_full(norm_e)}"
+        batch_code = f"{norm_s.replace('-','')}_{norm_e.replace('-','')}"
+    elif norm_s:
+        thai_date = f"ตั้งแต่ {format_thai_date_full(norm_s)}"
+        batch_code = f"from_{norm_s.replace('-','')}"
+    elif norm_e:
+        thai_date = f"ถึงวันที่ {format_thai_date_full(norm_e)}"
+        batch_code = f"until_{norm_e.replace('-','')}"
+    elif norm_d:
+        thai_date = format_thai_date_full(norm_d)
+        batch_code = norm_d.replace("-", "")
     else:
-        today_s = datetime.now().strftime("%Y-%m-%d")
+        today_s = _now_bkk().strftime("%Y-%m-%d")
         thai_date = format_thai_date_full(today_s)
-        batch_code = datetime.now().strftime("%Y%m%d")
+        batch_code = _now_bkk().strftime("%Y%m%d")
 
     import hashlib
     batch_code = re.sub(r"[^0-9A-Za-z_]", "", batch_code)
@@ -2694,7 +2793,7 @@ def view_prescription_batch_requisition(batch_id):
     """
     logs = database.get_dispensing_logs_by_batch(batch_id)
     if not logs:
-        return f"ไม่พบข้อมูลใบเบิกจ่ายยาสำหรับเลขที่ใบสั่งยา: {batch_id}", 404
+        return f"ไม่พบข้อมูลใบเบิกจ่ายยาสำหรับเลขที่ใบสั่งยา: {html_escape(batch_id)}", 404
 
     first_log = logs[0]
     created_at = first_log.get("created_at", "")
@@ -2720,10 +2819,11 @@ def view_prescription_batch_requisition(batch_id):
     dispenser_formal_title = formal_name if formal_name else "เภสัชกร / เจ้าหน้าที่ประจำคลังยา"
     dispenser_clean_name = formal_name
 
-    print_datetime = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    print_datetime = _now_bkk().strftime("%d/%m/%Y %H:%M:%S")
     ref_code = batch_id.split("-")[-1] if "-" in batch_id else secrets.token_hex(4).upper()
 
     is_any_voided = any(bool(l.get("is_voided")) for l in logs)
+    all_voided = all(bool(l.get("is_voided")) for l in logs)
 
     return render_template(
         "requisition_slip.html",
@@ -2774,7 +2874,7 @@ def export_stock_in_excel():
     drug_id     = request.args.get("drug_id")
     include_voided = request.args.get("include_voided") == "1"
     logs = database.get_stock_in_logs(
-        limit=10000,
+        limit=100000,
         drug_id=drug_id,
         date_filter=date_filter,
         start_date=start_date,
@@ -2936,7 +3036,10 @@ def line_webhook():
 def get_line_config():
     subscribers = database.get_line_subscribers()
     target_id = Config.PHARMACY_LINE_TARGET_ID or database.get_app_setting("line_notify_target") or ""
-    days = int(database.get_app_setting("expiry_alert_days") or Config.EXPIRY_ALERT_DAYS or 60)
+    try:
+        days = int(database.get_app_setting("expiry_alert_days") or Config.EXPIRY_ALERT_DAYS or 60)
+    except (TypeError, ValueError):
+        days = int(Config.EXPIRY_ALERT_DAYS or 60)
     last_sent = database.get_app_setting("last_expiry_alert_sent") or "ยังไม่เคยส่ง"
     expiring = database.get_expiring_drugs(days=days)
 
@@ -2956,25 +3059,29 @@ def get_line_config():
 @app.route("/api/line/config", methods=["POST"])
 @login_required
 def update_line_config():
-    data = request.json or {}
+    data = _json_dict()
     target_id = data.get("target_id")
     days = data.get("expiry_alert_days")
 
     if target_id is not None:
         database.set_app_setting("line_notify_target", str(target_id).strip())
-    if days is not None:
+    if days is not None and str(days).strip() != "":
         try:
-            database.set_app_setting("expiry_alert_days", int(days))
-        except ValueError:
-            pass
+            days_int = int(days)
+            if days_int < 1 or days_int > 3650:
+                return jsonify({"ok": False, "error": "จำนวนวันแจ้งเตือนต้องอยู่ระหว่าง 1 ถึง 3650 วัน"}), 400
+            database.set_app_setting("expiry_alert_days", days_int)
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "จำนวนวันแจ้งเตือนต้องเป็นตัวเลขจำนวนเต็ม"}), 400
 
+    audit('UPDATE_LINE_CONFIG', 'line', '', str(target_id or ''), f"expiry_alert_days={days}")
     return jsonify({"ok": True, "message": "อัปเดตการตั้งค่า LINE เรียบร้อยแล้ว"})
 
 @app.route("/api/line/send-expiry-alert", methods=["POST"])
 @login_required
 def trigger_line_expiry_alert():
     """Manual or API trigger to send expiration alert to LINE."""
-    data = request.json or {}
+    data = _json_dict()
     days_input = data.get("days")
     try:
         days = int(days_input) if days_input else int(database.get_app_setting("expiry_alert_days") or Config.EXPIRY_ALERT_DAYS or 60)
@@ -2984,6 +3091,9 @@ def trigger_line_expiry_alert():
     force = data.get("force", True)
 
     result = line_bot.send_expiring_drugs_alert(days=days, target_id=target_id, force=force)
+    audit('SEND_LINE_EXPIRY_ALERT', 'line', '', str(target_id or ''), f"days={days} ok={result.get('ok')}")
+    if not result.get("ok"):
+        return jsonify(result), 400
     return jsonify(result)
 
 # ─────────────────────────────────────────────────────────────
@@ -3002,7 +3112,10 @@ def start_expiry_alert_scheduler():
         time.sleep(10) # Initial grace period
         while True:
             try:
-                days = int(database.get_app_setting("expiry_alert_days") or Config.EXPIRY_ALERT_DAYS or 60)
+                try:
+                    days = int(database.get_app_setting("expiry_alert_days") or Config.EXPIRY_ALERT_DAYS or 60)
+                except (TypeError, ValueError):
+                    days = int(Config.EXPIRY_ALERT_DAYS or 60)
                 # Calls send_expiring_drugs_alert with force=False so it only triggers once per day
                 line_bot.send_expiring_drugs_alert(days=days, force=False)
             except Exception as e:
@@ -3055,7 +3168,7 @@ def get_backups():
 @login_required
 def download_backup_file(filename):
     safe_name = os.path.basename(filename)
-    backup_file = Path("backups") / safe_name
+    backup_file = BASE_DIR / "backups" / safe_name
     if not backup_file.exists() or not safe_name.endswith(".db"):
         return jsonify({"ok": False, "error": "ไม่พบไฟล์สำรองข้อมูลนี้"}), 404
     return send_file(str(backup_file), as_attachment=True, download_name=safe_name)

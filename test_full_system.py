@@ -469,7 +469,76 @@ class PharmaCoreSystemTestSuite(unittest.TestCase):
         self.assertEqual(in_logs_after[0]["balance_before"], 12000)
         self.assertEqual(in_logs_after[0]["balance_after"], 15000)
 
-        print("  ✓ All regression fixes (7.1-7.10) verified.")
+        # 7.11 Brand-new empty DB init_db() creates all schema columns cleanly on first run
+        import sqlite3
+        fresh_db = os.path.join(_TMP_TEST_DIR, "fresh_first_run.db")
+        orig_db = Config.DB_PATH
+        try:
+            Config.DB_PATH = fresh_db
+            database.init_db()
+            c_fresh = sqlite3.connect(fresh_db)
+            sin_cols = [r[1] for r in c_fresh.execute("PRAGMA table_info(stock_in_logs)").fetchall()]
+            out_cols = [r[1] for r in c_fresh.execute("PRAGMA table_info(dispensing_logs)").fetchall()]
+            sub_cols = [r[1] for r in c_fresh.execute("PRAGMA table_info(line_subscribers)").fetchall()]
+            c_fresh.close()
+            self.assertIn("lot_id", sin_cols)
+            self.assertIn("lot_id", out_cols)
+            self.assertIn("lot_number", out_cols)
+            self.assertIn("is_staff", sub_cols)
+        finally:
+            Config.DB_PATH = orig_db
+
+        # 7.12 pack_size == 2 Stock Card per-pack price & 0-cost stock-in valuation preservation
+        d_pk2 = database.add_drug({
+            "code": "REG-PK2-01", "name": "Pack2 Price Drug", "stock_qty": 0,
+            "unit": "ขวด", "pack_size": 2, "pack_unit": "กล่อง",
+            "cost": 10.0, "price": 10.0,
+        })
+        database.stock_in(d_pk2["id"], 4, lot_number="LOT-P2", cost_per_unit=10.0)
+        database.stock_in(d_pk2["id"], 2, lot_number="LOT-FREE", cost_per_unit=0.0)
+        sc_pk2 = database.get_stock_card_data(d_pk2["id"], unit_mode="pack")
+        self.assertEqual(sc_pk2["transactions"][0]["price"], 20)
+        self.assertEqual(sc_pk2["transactions"][1]["price"], 0)
+        self.assertEqual(sc_pk2["transactions"][1]["balance_value"], 40)
+
+        # 7.13 API routes: batch pack dispense, mixed ref guard, void slip totals, 404 delete, XSS escape
+        d_bt = database.add_drug({
+            "code": "REG-BT-01", "name": "Batch Pack Drug", "stock_qty": 25,
+            "unit": "เม็ด", "pack_size": 10, "pack_unit": "กล่อง",
+            "cost": 5.0, "price": 5.0,
+        })
+        # Combined 20 + 10 > 25 must fail atomically across id + code
+        res_over_mix = self.client.post("/api/dispense/batch", json={
+            "items": [{"drug_id": d_bt["id"], "quantity": 20}, {"drug_id": "REG-BT-01", "quantity": 10}],
+            "patient_name": "Test Patient"
+        })
+        self.assertEqual(res_over_mix.status_code, 400)
+        # Valid pack batch dispense: 2 boxes = 20 units
+        res_ok_pack = self.client.post("/api/dispense/batch", json={
+            "items": [{"drug_id": d_bt["id"], "quantity": 2, "input_unit": "pack"}],
+            "patient_name": "Pack Patient"
+        })
+        self.assertEqual(res_ok_pack.status_code, 200)
+        self.assertEqual(database.get_drug_by_id(d_bt["id"])["stock_qty"], 5)
+
+        # Missing drug delete returns 404; voided single requisition slip totals 0; reflected XSS escaped
+        self.assertEqual(self.client.delete("/api/drugs/999999").status_code, 404)
+        bad_xss = self.client.get("/api/dispense/requisition/batch/<img%20src=x%20onerror=alert(1)>")
+        self.assertEqual(bad_xss.status_code, 404)
+        self.assertNotIn(b"<img src=x", bad_xss.data)
+        self.assertIn(b"&lt;img src=x", bad_xss.data)
+
+        single_lid = res_ok_pack.get_json()["result"]["log_ids"][0]
+        database.void_dispensing_log(single_lid, reason="test void")
+        void_slip = self.client.get(f"/api/dispense/requisition/{single_lid}")
+        self.assertEqual(void_slip.status_code, 200)
+        self.assertIn("฿0.00", void_slip.data.decode("utf-8"))
+
+        # 7.14 Reject NaN / Inf quantities
+        res_nan = self.client.post("/api/dispense", json={"drug_id": d_bt["id"], "quantity": float("nan")})
+        self.assertEqual(res_nan.status_code, 400)
+
+        print("  ✓ All regression fixes (7.1-7.14) verified.")
 
     @classmethod
     def tearDownClass(cls):

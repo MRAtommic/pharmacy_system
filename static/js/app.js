@@ -7,6 +7,7 @@
 const PHARMACY_BASE = (typeof window !== 'undefined' && window.PHARMACY_BASE !== undefined) 
     ? window.PHARMACY_BASE 
     : (typeof window !== 'undefined' && window.location.pathname.startsWith('/pharmacy') ? '/pharmacy' : '');
+const API_BASE_URL = PHARMACY_BASE;
 
 if (PHARMACY_BASE && typeof window !== 'undefined' && window.fetch) {
     const _originalFetch = window.fetch;
@@ -207,7 +208,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const editStockInParam = urlParams.get('edit_stock_in');
     if (editStockInParam) {
         setTimeout(async () => {
-            if (typeof switchTab === 'function') switchTab('stock-in');
+            if (typeof switchTab === 'function') switchTab('stockin');
             if (typeof loadStockInLogs === 'function') await loadStockInLogs();
             openEditStockInModal(Number(editStockInParam));
         }, 400);
@@ -434,7 +435,7 @@ function renderDrugsTable(drugs) {
         if (tbody) {
             tbody.innerHTML = `
                 <tr>
-                    <td colspan="8" style="text-align: center; padding: 3rem 1rem; color: var(--text-muted);">
+                    <td colspan="5" style="text-align: center; padding: 3rem 1rem; color: var(--text-muted);">
                         <i class="fas fa-prescription-bottle" style="font-size: 2rem; color: var(--text-subtle); margin-bottom: 0.5rem; display: block;"></i>
                         ไม่พบรายการยาตามเงื่อนไขที่ค้นหา
                     </td>
@@ -493,8 +494,8 @@ function renderDrugsTable(drugs) {
             }
 
             const thumbHtml = d.image_url
-                ? `<div class="drug-table-thumb" onclick="openImageLightbox('${escapeHtml(d.image_url)}', '${escapeHtml(d.name)}', '${escapeHtml(d.code)}')" title="คลิกดูภาพขยาย">
-                     <img src="${escapeHtml(d.image_url)}" alt="${escapeHtml(d.name)}" loading="lazy" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'drug-table-thumb-fallback\\'><i class=\\'fas fa-pills\\'></i></div>';">
+                ? `<div class="drug-table-thumb" onclick="openImageLightbox('${escapeJsInAttr(d.image_url)}', '${escapeJsInAttr(d.name)}', '${escapeJsInAttr(d.code)}')" title="คลิกดูภาพขยาย">
+                     <img src="${safeHref(d.image_url)}" alt="${escapeHtml(d.name)}" loading="lazy" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'drug-table-thumb-fallback\\'><i class=\\'fas fa-pills\\'></i></div>';">
                    </div>`
                 : `<div class="drug-table-thumb-fallback" title="ยังไม่มีภาพยา"><i class="fas fa-pills"></i></div>`;
 
@@ -581,8 +582,8 @@ function renderDrugsTable(drugs) {
             const isExpired = d.is_expired;
 
             const mobileThumbHtml = d.image_url
-                ? `<div class="drug-card-thumb" onclick="openImageLightbox('${escapeHtml(d.image_url)}', '${escapeHtml(d.name)}', '${escapeHtml(d.code)}')" title="คลิกดูภาพขยาย">
-                     <img src="${escapeHtml(d.image_url)}" alt="${escapeHtml(d.name)}" loading="lazy" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'drug-card-thumb-fallback\\'><i class=\\'fas fa-pills\\'></i></div>';">
+                ? `<div class="drug-card-thumb" onclick="openImageLightbox('${escapeJsInAttr(d.image_url)}', '${escapeJsInAttr(d.name)}', '${escapeJsInAttr(d.code)}')" title="คลิกดูภาพขยาย">
+                     <img src="${safeHref(d.image_url)}" alt="${escapeHtml(d.name)}" loading="lazy" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'drug-card-thumb-fallback\\'><i class=\\'fas fa-pills\\'></i></div>';">
                    </div>`
                 : `<div class="drug-card-thumb-fallback" title="ยังไม่มีภาพยา"><i class="fas fa-pills"></i></div>`;
 
@@ -972,12 +973,12 @@ function openEditDrugModal(id) {
     setVal('drugPackagingInput', drug.packaging || '');
     setVal('drugPackSizeInput', drug.pack_size || '');
     setVal('drugDefaultDispenseModeInput', drug.default_dispense_mode || '');
-    setVal('drugStockInput', drug.stock_qty || 0);
+    setVal('drugStockInput', drug.stock_qty ?? 0);
     setDrugStockFieldMode(true);
     setVal('drugUnitInput', drug.unit || 'เม็ด');
-    setVal('drugMinInput', drug.min_threshold || 10);
-    setVal('drugPriceInput', drug.price || 0);
-    setVal('drugCostInput', drug.cost || 0);
+    setVal('drugMinInput', drug.min_threshold ?? 10);
+    setVal('drugPriceInput', drug.price ?? 0);
+    setVal('drugCostInput', drug.cost ?? 0);
     setVal('drugLotInput', drug.lot_number || '');
     setVal('drugExpiryInput', drug.expiry_date || '');
     setVal('drugLocationInput', drug.location || '');
@@ -1117,7 +1118,7 @@ async function saveDrug(e) {
         stock_qty: parseFloat(getVal('drugStockInput', '0')) || 0,
         opening_fiscal_year: getVal('drugOpeningFiscalYearInput') === 'CUSTOM' ? getVal('drugCustomOpeningFiscalYearInput') : getVal('drugOpeningFiscalYearInput', '2567'),
         unit: getVal('drugUnitInput', 'เม็ด'),
-        min_threshold: parseFloat(getVal('drugMinInput', '10')) || 10,
+        min_threshold: (() => { const m = parseFloat(getVal('drugMinInput', '10')); return isNaN(m) ? 10 : Math.max(0, m); })(),
         price: parseFloat(getVal('drugPriceInput', '0')) || 0,
         cost: parseFloat(getVal('drugCostInput', '0')) || 0,
         lot_number: getVal('drugLotInput'),
@@ -1147,6 +1148,14 @@ async function saveDrug(e) {
         }
     }
 
+    const submitBtn = document.getElementById('btnSaveDrugSubmit');
+    if (submitBtn && submitBtn.disabled) return;
+    const origBtnHtml = submitBtn ? submitBtn.innerHTML : '';
+    if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> กำลังบันทึก...';
+    }
+
     try {
         const url = isEdit ? `/api/drugs/${id}` : '/api/drugs';
         const method = isEdit ? 'PUT' : 'POST';
@@ -1167,6 +1176,11 @@ async function saveDrug(e) {
     } catch (e) {
         console.error('Save drug error:', e);
         showToast('ไม่สามารถบันทึกข้อมูลได้', 'error');
+    } finally {
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = origBtnHtml || '<i class="fas fa-check"></i> บันทึก';
+        }
     }
 }
 
@@ -1269,10 +1283,41 @@ function onDispenseQtyChange() {
         }
     }
 
+    const lotSelect = document.getElementById('dispenseLotSelect');
+    const selectedLotId = lotSelect ? lotSelect.value : '';
+    let maxBaseStock = currentStock;
+    let lotLabel = '';
+    if (selectedLotId) {
+        const chosenLot = (drug.lots || []).find(l => l.id == selectedLotId);
+        if (chosenLot) {
+            maxBaseStock = Number(chosenLot.stock_qty) || 0;
+            lotLabel = chosenLot.lot_number || '';
+        }
+    }
+
+    const qtyInput = document.getElementById('dispenseQtyInput');
+    if (qtyInput) {
+        qtyInput.max = usesPack ? Math.floor((maxBaseStock / ps) * 10000) / 10000 : maxBaseStock;
+    }
+
+    if (qty <= 0) {
+        if (submitBtn) submitBtn.disabled = true;
+        return;
+    }
+
     if (qty > currentStock) {
         if (alertEl) alertEl.style.display = 'block';
         if (alertText) {
-            alertText.innerHTML = `<strong style="color: #E11D48;"><i class="fas fa-ban"></i> จำนวนเกินสต็อก:</strong> ในคลังมียาเพียง <strong>${currentStock} ${drug.unit}</strong>`;
+            alertText.innerHTML = `<strong style="color: #E11D48;"><i class="fas fa-ban"></i> จำนวนเกินสต็อก:</strong> ในคลังมียาเพียง <strong>${currentStock} ${escapeHtml(drug.unit)}</strong>`;
+        }
+        if (submitBtn) submitBtn.disabled = true;
+        return;
+    }
+
+    if (selectedLotId && qty > maxBaseStock) {
+        if (alertEl) alertEl.style.display = 'block';
+        if (alertText) {
+            alertText.innerHTML = `<strong style="color: #E11D48;"><i class="fas fa-ban"></i> เกินยอดคงเหลือของล็อต ${escapeHtml(lotLabel)}:</strong> ล็อตนี้เหลือเพียง <strong>${maxBaseStock} ${escapeHtml(drug.unit)}</strong>`;
         }
         if (submitBtn) submitBtn.disabled = true;
         return;
@@ -1355,8 +1400,6 @@ function openDispenseModalForDrug(drugOrId, channel = 'WEB_MANUAL', preselectLot
         lotSelect.innerHTML = lotOptionsHtml;
     }
 
-    onDispenseLotSelectChange();
-
     const qtyInput = document.getElementById('dispenseQtyInput');
     if (qtyInput) {
         qtyInput.value = 1;
@@ -1391,7 +1434,7 @@ function openDispenseModalForDrug(drugOrId, channel = 'WEB_MANUAL', preselectLot
             unitLabel.style.display = '';
         }
     }
-    onDispenseQtyChange();
+    onDispenseLotSelectChange();
     document.getElementById('dispensePatientInput').value = '';
     document.getElementById('dispenseNoteInput').value = '';
 
@@ -1434,8 +1477,7 @@ function openDispenseModalForDrug(drugOrId, channel = 'WEB_MANUAL', preselectLot
         submitBtn.disabled = true;
         submitBtn.innerHTML = 'ยืนยันตัดสต็อก';
         setTimeout(() => {
-            const btn = document.getElementById('btnSubmitDispense');
-            if (btn && !isDispensing) btn.disabled = false;
+            if (!isDispensing) onDispenseQtyChange();
         }, 450);
     }
 
@@ -1449,19 +1491,22 @@ function onDispenseLotSelectChange() {
     const hintEl = document.getElementById('dispenseLotHint');
     const qtyInput = document.getElementById('dispenseQtyInput');
     const lotId = lotSelect ? lotSelect.value : '';
+    const ps = dispensePackSize(drug);
+    const usesPack = dispenseUsesPack() && ps > 1;
 
     if (lotId) {
         const lot = (drug.lots || []).find(l => l.id == lotId);
         if (lot) {
             const lotStock = Number(lot.stock_qty) || 0;
-            if (qtyInput) qtyInput.max = lotStock;
+            if (qtyInput) qtyInput.max = usesPack ? Math.floor((lotStock / ps) * 10000) / 10000 : lotStock;
             if (hintEl) {
                 hintEl.innerHTML = `ล็อต <strong>${escapeHtml(lot.lot_number)}</strong> เหลือ ${lotStock} ${escapeHtml(drug.unit)}`;
                 hintEl.style.color = '#0284c7';
             }
         }
     } else {
-        if (qtyInput) qtyInput.max = drug.stock_qty;
+        const curStock = Number(drug.stock_qty) || 0;
+        if (qtyInput) qtyInput.max = usesPack ? Math.floor((curStock / ps) * 10000) / 10000 : curStock;
         if (hintEl) {
             hintEl.innerHTML = `ตัดล็อตที่หมดอายุก่อน`;
             hintEl.style.color = '#047857';
@@ -1470,16 +1515,18 @@ function onDispenseLotSelectChange() {
     onDispenseQtyChange();
 }
 
-function closeDispenseModal() {
+function closeDispenseModal(forceUnlock = true) {
     const modal = document.getElementById('dispenseModal');
     if (modal) modal.classList.remove('active');
     selectedDrugForDispense = null;
     currentDispenseChannel = 'WEB_MANUAL';
-    isDispensing = false;
-    const submitBtn = document.getElementById('btnSubmitDispense');
-    if (submitBtn) {
-        submitBtn.disabled = false;
-        submitBtn.innerHTML = 'ยืนยันตัดสต็อก';
+    if (forceUnlock) {
+        isDispensing = false;
+        const submitBtn = document.getElementById('btnSubmitDispense');
+        if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.innerHTML = 'ยืนยันตัดสต็อก';
+        }
     }
 }
 
@@ -1595,7 +1642,7 @@ async function submitDispense(e) {
 async function executeDispense(drug, qty, channel, dispenser, patient, notes, lotId = null, createdAt = null) {
     if (isDispensing) return;
 
-    // 1. Lock immediately so the button cannot be clicked again
+    // 1. Lock immediately so the button cannot be clicked again until request resolves
     isDispensing = true;
     const submitBtn = document.getElementById('btnSubmitDispense');
     if (submitBtn) {
@@ -1603,8 +1650,8 @@ async function executeDispense(drug, qty, channel, dispenser, patient, notes, lo
         submitBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> กำลังตัดสต็อก...';
     }
 
-    // 2. Instantly dismiss/close the pop-up modal so the user cannot click twice
-    closeDispenseModal();
+    // 2. Dismiss the modal visual while keeping isDispensing = true until fetch finishes
+    closeDispenseModal(false);
 
     // 3. Show immediate feedback toast so the user knows the action was received instantly
     showToast(`⏳ กำลังตัดสต็อก ${drug.name} (-${qty} ${drug.unit})...`, 'info');
@@ -1737,13 +1784,13 @@ function renderLogsTable(logs) {
             else if (l.channel.includes('QR')) channelBadge = '<span class="log-channel ch-scan">สแกน</span>';
 
             const driveBtn = l.drive_file_link
-                ? `<a href="${l.drive_file_link}" target="_blank" class="btn btn-outline" style="padding: 0.2rem 0.55rem; font-size: 0.725rem; height: 26px; color: var(--brand-600);"><i class="fab fa-google-drive"></i> ดูรูปสลิป</a>`
+                ? `<a href="${safeHref(l.drive_file_link)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="padding: 0.2rem 0.55rem; font-size: 0.725rem; height: 26px; color: var(--brand-600);"><i class="fab fa-google-drive"></i> ดูรูปสลิป</a>`
                 : '<span style="color: var(--text-subtle); font-size: 0.75rem;">-</span>';
 
             const drugImg = l.image_url || (typeof allDrugs !== 'undefined' && allDrugs.find(d => Number(d.id) === Number(l.drug_id) || (d.code && l.drug_code && d.code.trim().toUpperCase() === l.drug_code.trim().toUpperCase()))?.image_url);
             const thumbHtml = drugImg
-                ? `<div class="drug-table-thumb" onclick="openImageLightbox('${escapeHtml(drugImg)}', '${escapeHtml(l.drug_name)}', '${escapeHtml(l.drug_code || '')}')" title="คลิกดูภาพขยาย">
-                     <img src="${escapeHtml(drugImg)}" alt="${escapeHtml(l.drug_name)}" loading="lazy" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'drug-table-thumb-fallback\\'><i class=\\'fas fa-pills\\'></i></div>';">
+                ? `<div class="drug-table-thumb" onclick="openImageLightbox('${escapeJsInAttr(drugImg)}', '${escapeJsInAttr(l.drug_name)}', '${escapeJsInAttr(l.drug_code || '')}')" title="คลิกดูภาพขยาย">
+                     <img src="${safeHref(drugImg)}" alt="${escapeHtml(l.drug_name)}" loading="lazy" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'drug-table-thumb-fallback\\'><i class=\\'fas fa-pills\\'></i></div>';">
                    </div>`
                 : `<div class="drug-table-thumb-fallback" title="ยังไม่มีภาพยา"><i class="fas fa-pills"></i></div>`;
 
@@ -1778,7 +1825,7 @@ function renderLogsTable(logs) {
                     </td>
                     <td class="col-channel" style="text-align: center;">
                         ${channelBadge}
-                        ${l.drive_file_link ? `<div><a href="${l.drive_file_link}" target="_blank" class="log-link">สลิป</a></div>` : ''}
+                        ${l.drive_file_link ? `<div><a href="${safeHref(l.drive_file_link)}" target="_blank" rel="noopener noreferrer" class="log-link">สลิป</a></div>` : ''}
                     </td>
                     <td class="col-dispenser">
                         <div class="log-person">${who}</div>
@@ -1796,7 +1843,7 @@ function renderLogsTable(logs) {
                             `}
                             ${!l.is_voided ? `
                                 <button type="button" class="log-btn" onclick="openEditDispenseModal(${l.id})" title="แก้ไขรายการจ่ายย้อนหลัง" style="color: #0284C7; border-color: #BAE6FD;">แก้ไข</button>
-                                <button class="log-btn log-btn-danger" onclick="voidDispense(${l.id}, '${escapeHtml(l.drug_name)}', ${l.quantity})" title="ยกเลิกรายการจ่ายและคืนยาเข้าสต็อก">ยกเลิก</button>
+                                <button class="log-btn log-btn-danger" onclick="voidDispense(${l.id}, '${escapeJsInAttr(l.drug_name)}', ${l.quantity})" title="ยกเลิกรายการจ่ายและคืนยาเข้าสต็อก">ยกเลิก</button>
                             ` : ''}
                         </div>
                     </td>
@@ -1813,13 +1860,13 @@ function renderLogsTable(logs) {
             else if (l.channel.includes('QR')) channelBadge = '<span class="log-channel ch-scan">สแกน</span>';
 
             const driveBtn = l.drive_file_link
-                ? `<a href="${l.drive_file_link}" target="_blank" class="btn btn-outline" style="padding: 0.15rem 0.45rem; font-size: 0.7rem; height: 26px; color: var(--brand-600);"><i class="fab fa-google-drive"></i> รูป</a>`
+                ? `<a href="${safeHref(l.drive_file_link)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline" style="padding: 0.15rem 0.45rem; font-size: 0.7rem; height: 26px; color: var(--brand-600);"><i class="fab fa-google-drive"></i> รูป</a>`
                 : '';
 
             const drugImg = l.image_url || (typeof allDrugs !== 'undefined' && allDrugs.find(d => Number(d.id) === Number(l.drug_id) || (d.code && l.drug_code && d.code.trim().toUpperCase() === l.drug_code.trim().toUpperCase()))?.image_url);
             const mobileThumbHtml = drugImg
-                ? `<div class="drug-card-thumb" onclick="openImageLightbox('${escapeHtml(drugImg)}', '${escapeHtml(l.drug_name)}', '${escapeHtml(l.drug_code || '')}')" title="คลิกดูภาพขยาย" style="width: 44px; height: 44px; min-width: 44px; max-width: 44px; min-height: 44px; max-height: 44px; border-radius: 8px; overflow: hidden; display: flex; align-items: center; justify-content: center; background: var(--bg-subtle); border: 1px solid var(--border-default); cursor: pointer; flex-shrink: 0;">
-                     <img src="${escapeHtml(drugImg)}" alt="${escapeHtml(l.drug_name)}" loading="lazy" style="width: 44px; height: 44px; object-fit: cover; border-radius: 7px;" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'drug-card-thumb-fallback\\' style=\\'width:44px;height:44px;display:flex;align-items:center;justify-content:center;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border-subtle);color:var(--text-subtle);\\'><i class=\\'fas fa-pills\\'></i></div>';">
+                ? `<div class="drug-card-thumb" onclick="openImageLightbox('${escapeJsInAttr(drugImg)}', '${escapeJsInAttr(l.drug_name)}', '${escapeJsInAttr(l.drug_code || '')}')" title="คลิกดูภาพขยาย" style="width: 44px; height: 44px; min-width: 44px; max-width: 44px; min-height: 44px; max-height: 44px; border-radius: 8px; overflow: hidden; display: flex; align-items: center; justify-content: center; background: var(--bg-subtle); border: 1px solid var(--border-default); cursor: pointer; flex-shrink: 0;">
+                     <img src="${safeHref(drugImg)}" alt="${escapeHtml(l.drug_name)}" loading="lazy" style="width: 44px; height: 44px; object-fit: cover; border-radius: 7px;" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'drug-card-thumb-fallback\\' style=\\'width:44px;height:44px;display:flex;align-items:center;justify-content:center;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border-subtle);color:var(--text-subtle);\\'><i class=\\'fas fa-pills\\'></i></div>';">
                    </div>`
                 : `<div class="drug-card-thumb-fallback" title="ยังไม่มีภาพยา" style="width: 44px; height: 44px; min-width: 44px; max-width: 44px; min-height: 44px; max-height: 44px; border-radius: 8px; display: flex; align-items: center; justify-content: center; background: var(--bg-subtle); border: 1px solid var(--border-subtle); color: var(--text-subtle); flex-shrink: 0;">
                      <i class="fas fa-pills"></i>
@@ -1866,7 +1913,7 @@ function renderLogsTable(logs) {
                         `}
                         ${!l.is_voided ? `
                             <button type="button" class="log-btn" onclick="openEditDispenseModal(${l.id})" style="color: #0284C7; border-color: #BAE6FD;">แก้ไข</button>
-                            <button type="button" class="log-btn log-btn-danger" onclick="voidDispense(${l.id}, '${escapeHtml(l.drug_name)}', ${l.quantity})">ยกเลิก</button>
+                            <button type="button" class="log-btn log-btn-danger" onclick="voidDispense(${l.id}, '${escapeJsInAttr(l.drug_name)}', ${l.quantity})">ยกเลิก</button>
                         ` : ''}
                     </div>
                 </div>
@@ -1963,14 +2010,17 @@ function onEditDispenseQtyChange() {
     const hint = document.getElementById('editDispenseQtyHint');
     if (!hint) return;
 
+    const btnSubmitEdit = document.getElementById('btnSubmitEditDispense');
     if (isNaN(cur) || cur <= 0) {
         hint.style.display = 'block';
         hint.style.background = '#FEE2E2';
         hint.style.color = '#B91C1C';
         hint.style.border = '1px solid #FCA5A5';
         hint.innerHTML = '<i class="fas fa-circle-exclamation"></i> จำนวนที่ตัดจ่ายต้องมากกว่า 0';
+        if (btnSubmitEdit) btnSubmitEdit.disabled = true;
         return;
     }
+    if (btnSubmitEdit) btnSubmitEdit.disabled = false;
 
     const diff = cur - orig;
     if (diff === 0) {
@@ -3067,7 +3117,7 @@ async function updateCameraList() {
             availableCameras = devices;
             if (selectEl) {
                 selectEl.innerHTML = devices.map((d, idx) => `
-                    <option value="${d.id}" ${d.id === selectedCameraId ? 'selected' : ''}>${d.label || 'กล้องตัวที่ ' + (idx + 1)}</option>
+                    <option value="${escapeHtml(d.id)}" ${d.id === selectedCameraId ? 'selected' : ''}>${escapeHtml(d.label || 'กล้องตัวที่ ' + (idx + 1))}</option>
                 `).join('');
                 selectEl.style.display = 'inline-block';
             }
@@ -3590,7 +3640,7 @@ function showToast(message, type = 'info', duration = 3200) {
         position: fixed;
         bottom: 1.75rem;
         right: 1.75rem;
-        z-index: 10040;
+        z-index: 10060;
         background-color: var(--bg-surface);
         border: 1px solid var(--border-default);
         border-left: 4px solid ${borderColor};
@@ -3724,6 +3774,25 @@ function escapeHtml(str) {
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#039;');
+}
+
+function escapeJsInAttr(str) {
+    if (str === null || str === undefined) return '';
+    const jsSafe = String(str)
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n');
+    return escapeHtml(jsSafe);
+}
+
+function safeHref(url) {
+    const raw = String(url || '').trim();
+    if (!raw) return '#';
+    if (raw.startsWith('/') || /^https?:\/\//i.test(raw)) {
+        return escapeHtml(raw);
+    }
+    return '#';
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -4795,8 +4864,8 @@ function renderStockInTable(logs) {
         tbody.innerHTML = pagedStockIn.map(l => {
                 const drugImg = l.image_url || (typeof allDrugs !== 'undefined' && allDrugs.find(d => Number(d.id) === Number(l.drug_id) || (d.code && l.drug_code && d.code.trim().toUpperCase() === l.drug_code.trim().toUpperCase()))?.image_url);
                 const thumbHtml = drugImg
-                    ? `<div class="drug-table-thumb" onclick="openImageLightbox('${escapeHtml(drugImg)}', '${escapeHtml(l.drug_name)}', '${escapeHtml(l.drug_code || '')}')" title="คลิกดูภาพขยาย">
-                         <img src="${escapeHtml(drugImg)}" alt="${escapeHtml(l.drug_name)}" loading="lazy" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'drug-table-thumb-fallback\\'><i class=\\'fas fa-pills\\'></i></div>';">
+                    ? `<div class="drug-table-thumb" onclick="openImageLightbox('${escapeJsInAttr(drugImg)}', '${escapeJsInAttr(l.drug_name)}', '${escapeJsInAttr(l.drug_code || '')}')" title="คลิกดูภาพขยาย">
+                         <img src="${safeHref(drugImg)}" alt="${escapeHtml(l.drug_name)}" loading="lazy" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'drug-table-thumb-fallback\\'><i class=\\'fas fa-pills\\'></i></div>';">
                        </div>`
                     : `<div class="drug-table-thumb-fallback" title="ยังไม่มีภาพยา"><i class="fas fa-pills"></i></div>`;
 
@@ -4868,8 +4937,8 @@ function renderStockInTable(logs) {
             cards.innerHTML = pagedStockIn.map(l => {
                 const drugImg = l.image_url || (typeof allDrugs !== 'undefined' && allDrugs.find(d => Number(d.id) === Number(l.drug_id) || (d.code && l.drug_code && d.code.trim().toUpperCase() === l.drug_code.trim().toUpperCase()))?.image_url);
                 const mobileThumbHtml = drugImg
-                    ? `<div class="drug-card-thumb" onclick="openImageLightbox('${escapeHtml(drugImg)}', '${escapeHtml(l.drug_name)}', '${escapeHtml(l.drug_code || '')}')" title="คลิกดูภาพขยาย" style="width: 44px; height: 44px; min-width: 44px; max-width: 44px; min-height: 44px; max-height: 44px; border-radius: 8px; overflow: hidden; display: flex; align-items: center; justify-content: center; background: var(--bg-subtle); border: 1px solid var(--border-default); cursor: pointer; flex-shrink: 0;">
-                         <img src="${escapeHtml(drugImg)}" alt="${escapeHtml(l.drug_name)}" loading="lazy" style="width: 44px; height: 44px; object-fit: cover; border-radius: 7px;" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'drug-card-thumb-fallback\\' style=\\'width:44px;height:44px;display:flex;align-items:center;justify-content:center;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border-subtle);color:var(--text-subtle);\\'><i class=\\'fas fa-pills\\'></i></div>';">
+                    ? `<div class="drug-card-thumb" onclick="openImageLightbox('${escapeJsInAttr(drugImg)}', '${escapeJsInAttr(l.drug_name)}', '${escapeJsInAttr(l.drug_code || '')}')" title="คลิกดูภาพขยาย" style="width: 44px; height: 44px; min-width: 44px; max-width: 44px; min-height: 44px; max-height: 44px; border-radius: 8px; overflow: hidden; display: flex; align-items: center; justify-content: center; background: var(--bg-subtle); border: 1px solid var(--border-default); cursor: pointer; flex-shrink: 0;">
+                         <img src="${safeHref(drugImg)}" alt="${escapeHtml(l.drug_name)}" loading="lazy" style="width: 44px; height: 44px; object-fit: cover; border-radius: 7px;" onerror="this.onerror=null; this.parentElement.innerHTML='<div class=\\'drug-card-thumb-fallback\\' style=\\'width:44px;height:44px;display:flex;align-items:center;justify-content:center;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border-subtle);color:var(--text-subtle);\\'><i class=\\'fas fa-pills\\'></i></div>';">
                        </div>`
                     : `<div class="drug-card-thumb-fallback" title="ยังไม่มีภาพยา" style="width: 44px; height: 44px; min-width: 44px; max-width: 44px; min-height: 44px; max-height: 44px; border-radius: 8px; display: flex; align-items: center; justify-content: center; background: var(--bg-subtle); border: 1px solid var(--border-subtle); color: var(--text-subtle); flex-shrink: 0;">
                          <i class="fas fa-pills"></i>
@@ -5070,7 +5139,7 @@ function openEditStockInModal(logId) {
     document.getElementById('editPreviewDrugName').textContent = log.drug_name || '-';
     
     const drug = typeof allDrugs !== 'undefined' ? allDrugs.find(d => Number(d.id) === Number(log.drug_id)) : null;
-    const curStock = drug ? drug.stock_qty : (log.current_drug_stock || log.balance_after || 0);
+    const curStock = drug ? drug.stock_qty : (log.current_drug_stock !== undefined ? log.current_drug_stock : (log.balance_after || 0));
     const unitStr = drug ? drug.unit : (log.unit || 'หน่วย');
     document.getElementById('editPreviewCurrentStock').textContent = curStock;
     document.getElementById('editPreviewUnit').textContent = unitStr;
@@ -5244,11 +5313,14 @@ function calcEditStockInImpact() {
     const origQty = parseFloat(document.getElementById('editStockInOriginalQty')?.value || '0');
     const inputQty = parseFloat(document.getElementById('editStockInQty')?.value || '0');
     const newBaseQty = usesPack ? (inputQty * ps) : inputQty;
-    const cost = parseFloat(document.getElementById('editStockInCost')?.value || '0') || 0;
+    const costRaw = (document.getElementById('editStockInCost')?.value || '').trim();
+    const cost = costRaw ? (parseFloat(costRaw) || 0) : null;
     
     const totalCostInp = document.getElementById('editStockInTotalCost');
     if (totalCostInp) {
-        totalCostInp.value = '฿' + (inputQty * cost).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        totalCostInp.value = cost === null
+            ? 'คงทุนเดิม'
+            : '฿' + (inputQty * cost).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
     const curStock = parseFloat(document.getElementById('editPreviewCurrentStock')?.textContent || '0');
@@ -5787,7 +5859,7 @@ function openMobileUserMenu() {
 
     // Check line status from desktop badge if available
     const lineDot = document.getElementById('lineStatusDot');
-    const isLineActive = lineDot && lineDot.classList.contains('active');
+    const isLineActive = lineDot && (lineDot.classList.contains('active') || lineDot.classList.contains('warning'));
     if (lineBadge) {
         lineBadge.className = isLineActive ? 'badge badge-success' : 'badge badge-danger';
         lineBadge.innerHTML = isLineActive ? '<span class="status-dot-inline is-ok"></span>พร้อมใช้' : '<span class="status-dot-inline is-err"></span>ไม่พร้อม';
@@ -6102,7 +6174,7 @@ function addToRxCart(drugId) {
     } else {
         const ps = dispensePackSize(drug);
         const pref = (drug.default_dispense_mode || '').toLowerCase();
-        const defUnitMode = (ps > 1 && (pref === 'pack' || (pref !== 'unit' && curStock >= ps))) ? 'pack' : 'unit';
+        const defUnitMode = (ps > 1 && curStock >= ps && pref !== 'unit') ? 'pack' : 'unit';
         rxCart.push({
             drug: drug,
             quantity: 1,
@@ -6141,12 +6213,20 @@ function rxCartItemBaseQty(it) {
 function updateRxCartUnit(drugId, mode) {
     const item = rxCart.find(it => Number(it.drug.id) === Number(drugId));
     if (!item) return;
-    item.unitMode = mode === 'pack' ? 'pack' : 'unit';
+    const prevMode = item.unitMode || 'unit';
+    const nextMode = mode === 'pack' ? 'pack' : 'unit';
+    const ps = dispensePackSize(item.drug);
+    if (prevMode !== nextMode && ps > 1) {
+        const curQty = Number(item.quantity || 1);
+        item.quantity = nextMode === 'pack'
+            ? Math.max(0.01, Math.round((curQty / ps) * 10000) / 10000)
+            : Math.round(curQty * ps * 10000) / 10000;
+    }
+    item.unitMode = nextMode;
     const curStock = Number(item.drug.stock_qty || 0);
     const baseQty = rxCartItemBaseQty(item);
     if (baseQty > curStock) {
-        const ps = dispensePackSize(item.drug);
-        item.quantity = (item.unitMode === 'pack' && ps > 1) ? Math.max(0.01, Math.floor((curStock / ps) * 100) / 100) : curStock;
+        item.quantity = (nextMode === 'pack' && ps > 1) ? Math.floor((curStock / ps) * 10000) / 10000 : curStock;
     }
     updateRxCartBadges();
     renderRxCartModal();
@@ -6234,7 +6314,7 @@ function updateRxCartBadges() {
         if (count > 0) {
             floatingBar.style.display = 'flex';
             if (floatingCount) floatingCount.textContent = count;
-            if (floatingItemsText) floatingItemsText.textContent = `${count} รายการ (${totalQty} ชิ้น)`;
+            if (floatingItemsText) floatingItemsText.textContent = `${count} รายการ (${totalQty} หน่วย)`;
             if (floatingSubtitle) floatingSubtitle.textContent = `ยอดรวม ฿${totalPrice.toLocaleString('th-TH', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
         } else {
             floatingBar.style.display = 'none';
@@ -6317,7 +6397,7 @@ function renderRxCartModal() {
                 </div>
                 <div class="rx-col-stepper" style="display: flex; align-items: center; gap: 0.35rem;">
                     <div class="rx-qty-stepper">
-                        <button type="button" class="rx-qty-btn" onclick="updateRxCartQty(${d.id}, ${it.quantity - 1})" title="ลดจำนวน">
+                        <button type="button" class="rx-qty-btn" onclick="updateRxCartQty(${d.id}, ${it.quantity > 1 ? Math.round((it.quantity - 1) * 10000) / 10000 : Math.max(0.1, Math.round((it.quantity - 0.1) * 10000) / 10000)})" title="ลดจำนวน">
                             <i class="fas fa-minus" style="font-size: 0.7rem;"></i>
                         </button>
                         <input type="number" class="rx-qty-input" value="${it.quantity}" min="0.001" step="any" max="${maxInMode}" onchange="updateRxCartQty(${d.id}, this.value)">
@@ -6447,15 +6527,12 @@ async function submitRxBatchDispense() {
             openRxBatchSuccessModal(result);
         } else {
             showToast(data.error || 'เกิดข้อผิดพลาดในการตัดสต็อก', 'error');
-            if (submitBtn) {
-                submitBtn.disabled = false;
-                submitBtn.innerHTML = 'ยืนยันตัดสต็อก';
-            }
         }
     } catch (err) {
         showToast('การเชื่อมต่อล้มเหลว: ' + err.message, 'error');
+    } finally {
         if (submitBtn) {
-            submitBtn.disabled = false;
+            submitBtn.disabled = rxCart.length === 0;
             submitBtn.innerHTML = 'ยืนยันตัดสต็อก';
         }
     }
@@ -6661,7 +6738,7 @@ function renderCategoryManagerList() {
                     <button type="button" class="cat-action-btn" onclick="startEditCategoryInline(${cat.id})" title="แก้ไขชื่อ/สีหมวดหมู่">
                         <i class="fas fa-pen"></i>
                     </button>
-                    <button type="button" class="cat-action-btn cat-btn-delete" onclick="confirmDeleteCategory(${cat.id}, '${escapeHtml(cat.name).replace(/'/g, "\\'")}', ${drugCount})" title="ลบหมวดหมู่นี้">
+                    <button type="button" class="cat-action-btn cat-btn-delete" onclick="confirmDeleteCategory(${cat.id}, '${escapeJsInAttr(cat.name)}', ${drugCount})" title="ลบหมวดหมู่นี้">
                         <i class="fas fa-trash-can"></i>
                     </button>
                 </div>

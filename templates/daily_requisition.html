@@ -707,6 +707,7 @@
 
             thead { display: table-header-group; }
             tr { page-break-inside: avoid; break-inside: avoid; }
+            .signatures-section { page-break-inside: avoid; break-inside: avoid; }
             @page {
                 size: A4 portrait;
                 margin: 12mm 12mm 12mm 16mm;
@@ -720,7 +721,7 @@
     <div class="print-toolbar">
         <div class="toolbar-inner">
             <div class="toolbar-row-top">
-                <a href="/{% if request.args.get('code') %}?code={{ request.args.get('code') }}{% endif %}" class="btn-tool btn-outline-tool" title="กลับหน้าแดชบอร์ดหลัก">
+                <a href="/{% if request.args.get('code') %}?code={{ request.args.get('code') | urlencode }}{% endif %}" class="btn-tool btn-outline-tool" title="กลับหน้าแดชบอร์ดหลัก">
                     <i class="fas fa-arrow-left"></i> <span class="btn-text">กลับคลังยา</span><span class="btn-text-mobile">กลับ</span>
                 </a>
                 <div class="toolbar-group-actions">
@@ -739,7 +740,7 @@
             <div class="toolbar-row-filter">
                 <div class="toolbar-item-date">
                     <label class="toolbar-label" for="inputRequisitionDate"><i class="fas fa-calendar-alt"></i> วันที่:</label>
-                    <input type="date" id="inputRequisitionDate" class="toolbar-input" value="{{ selected_date }}" onchange="refreshRequisitionDate()" oninput="refreshRequisitionDate()">
+                    <input type="date" id="inputRequisitionDate" class="toolbar-input" value="{{ selected_date }}" onchange="refreshRequisitionDate()">
                 </div>
 
 
@@ -958,7 +959,10 @@
             if (code) apiUrl += `&code=${encodeURIComponent(code)}`;
 
             fetch(apiUrl)
-                .then(res => res.json())
+                .then(res => {
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    return res.json();
+                })
                 .then(res => {
                     if (!res.ok) {
                         alert(res.error || 'ไม่สามารถโหลดข้อมูลได้');

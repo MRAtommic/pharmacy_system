@@ -7,7 +7,8 @@ import os
 import io
 import json
 import logging
-from datetime import datetime
+import threading
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from googleapiclient.discovery import build
@@ -53,6 +54,7 @@ def extract_google_id(url_or_id, kind="sheet"):
 
 class PharmacyGoogleService:
     def __init__(self):
+        self._api_lock = threading.RLock()
         self.creds = None
         self.sheets_service = None
         self.drive_service = None
@@ -88,16 +90,19 @@ class PharmacyGoogleService:
                     client_secret=Config.GOOGLE_OAUTH2_CLIENT_SECRET,
                     scopes=OAUTH2_SCOPES
                 )
-
-                if (not creds.valid or creds.expired) and creds.refresh_token:
+                # Force token expiry check on startup when refresh_token is available (Credentials without expiry treats token as never-expired)
+                if oauth_refresh:
+                    creds.expiry = datetime.utcnow() - timedelta(seconds=1)
                     try:
                         creds.refresh(Request())
                         database.set_app_setting("google_oauth_access_token", creds.token)
                         logger.info("🔄 Refreshed Google OAuth token successfully")
                     except Exception as e:
                         logger.warning(f"OAuth refresh failed: {e}")
+                        self.connection_error = f"Google token expired: {e}"
+                        creds = None
 
-                if creds.valid:
+                if creds and creds.valid:
                     self.creds = creds
                     self.sheets_service = build("sheets", "v4", credentials=creds, cache_discovery=False)
                     self.drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
@@ -144,6 +149,8 @@ class PharmacyGoogleService:
             database.set_app_setting("google_oauth_access_token", access_token)
             if refresh_token:
                 database.set_app_setting("google_oauth_refresh_token", refresh_token)
+            else:
+                refresh_token = database.get_app_setting("google_oauth_refresh_token")
             database.set_app_setting("google_oauth_email", google_email)
 
             creds = Credentials(
@@ -152,7 +159,8 @@ class PharmacyGoogleService:
                 token_uri='https://oauth2.googleapis.com/token',
                 client_id=Config.GOOGLE_OAUTH2_CLIENT_ID,
                 client_secret=Config.GOOGLE_OAUTH2_CLIENT_SECRET,
-                scopes=OAUTH2_SCOPES
+                scopes=OAUTH2_SCOPES,
+                expiry=datetime.utcnow() + timedelta(seconds=3500)
             )
 
             drive_service = build("drive", "v3", credentials=creds, cache_discovery=False)
@@ -313,6 +321,8 @@ class PharmacyGoogleService:
                 }
                 res = self.sheets_service.spreadsheets().create(body=body).execute()
                 self.spreadsheet_id = res.get("spreadsheetId")
+                if self.spreadsheet_id:
+                    database.set_app_setting("pharmacy_spreadsheet_id", self.spreadsheet_id)
                 logger.info(f"🎉 Created brand new Pharmacy Google Spreadsheet: {self.spreadsheet_id}")
                 
                 # Setup headers
@@ -452,6 +462,16 @@ class PharmacyGoogleService:
         except Exception as e:
             logger.error(f"Error initializing sheet headers: {e}")
 
+    @staticmethod
+    def _safe_cell(val):
+        """Escape leading formula characters in untrusted text so Google Sheets cannot evaluate formulas."""
+        if isinstance(val, (int, float)):
+            return val
+        s = "" if val is None else str(val)
+        if s and s[0] in ("=", "+", "-", "@"):
+            return "'" + s
+        return s
+
     def sync_all_drugs_to_sheet(self, drugs_list):
         """
         Overwrite the Drug_Inventory tab with the latest drug list.
@@ -468,37 +488,38 @@ class PharmacyGoogleService:
 
         for d in drugs_list:
             rows.append([
-                d.get("code", ""),
-                d.get("name", ""),
-                d.get("generic_name", ""),
-                d.get("category", ""),
-                d.get("dosage_form", ""),
-                d.get("strength", ""),
+                self._safe_cell(d.get("code", "")),
+                self._safe_cell(d.get("name", "")),
+                self._safe_cell(d.get("generic_name", "")),
+                self._safe_cell(d.get("category", "")),
+                self._safe_cell(d.get("dosage_form", "")),
+                self._safe_cell(d.get("strength", "")),
                 d.get("stock_qty", 0),
-                d.get("unit", ""),
+                self._safe_cell(d.get("unit", "")),
                 d.get("min_threshold", 10),
                 d.get("price", 0.0),
-                d.get("expiry_date", ""),
-                d.get("location", ""),
-                d.get("updated_at", "")
+                self._safe_cell(d.get("expiry_date", "")),
+                self._safe_cell(d.get("location", "")),
+                self._safe_cell(d.get("updated_at", ""))
             ])
 
         try:
-            # Clear old content from A1 downwards
-            self.sheets_service.spreadsheets().values().clear(
-                spreadsheetId=self.spreadsheet_id,
-                range="Drug_Inventory!A1:M2000"
-            ).execute()
+            with self._api_lock:
+                # Clear old content from A1 downwards (wide enough rows)
+                self.sheets_service.spreadsheets().values().clear(
+                    spreadsheetId=self.spreadsheet_id,
+                    range="Drug_Inventory!A1:M"
+                ).execute()
 
-            # Write updated data
-            self.sheets_service.spreadsheets().values().update(
-                spreadsheetId=self.spreadsheet_id,
-                range="Drug_Inventory!A1",
-                valueInputOption="USER_ENTERED",
-                body={"values": rows}
-            ).execute()
+                # Write updated data
+                self.sheets_service.spreadsheets().values().update(
+                    spreadsheetId=self.spreadsheet_id,
+                    range="Drug_Inventory!A1",
+                    valueInputOption="USER_ENTERED",
+                    body={"values": rows}
+                ).execute()
 
-            self._format_sheet_tab("Drug_Inventory", num_cols=13)
+                self._format_sheet_tab("Drug_Inventory", num_cols=13)
             logger.info(f"✅ Synced {len(drugs_list)} drugs to Google Sheet: Drug_Inventory")
             return True, "Synced successfully"
         except Exception as e:
@@ -518,7 +539,7 @@ class PharmacyGoogleService:
                 import database
                 conn = database.get_db()
                 cur = conn.cursor()
-                cur.execute("SELECT * FROM dispensing_logs ORDER BY id ASC")
+                cur.execute("SELECT * FROM dispensing_logs WHERE (is_voided IS NULL OR is_voided = 0) ORDER BY created_at ASC, id ASC")
                 logs_list = [dict(r) for r in cur.fetchall()]
                 conn.close()
             except Exception as e:
@@ -532,35 +553,36 @@ class PharmacyGoogleService:
         rows = []
         for l in logs_list:
             rows.append([
-                l.get("created_at", ""),
-                l.get("drug_code", ""),
-                l.get("drug_name", ""),
+                self._safe_cell(l.get("created_at", "")),
+                self._safe_cell(l.get("drug_code", "")),
+                self._safe_cell(l.get("drug_name", "")),
                 l.get("quantity", 0),
                 l.get("balance_before", 0),
                 l.get("balance_after", 0),
-                l.get("channel", "WEB"),
-                l.get("dispensed_by", "เจ้าหน้าที่"),
+                self._safe_cell(l.get("channel", "WEB")),
+                self._safe_cell(l.get("dispensed_by", "เจ้าหน้าที่")),
                 l.get("drive_file_link", ""),
-                l.get("notes", "")
+                self._safe_cell(l.get("notes", ""))
             ])
 
         all_data = headers + rows
         try:
-            # Clear old rows across wide range to prevent ghost columns
-            self.sheets_service.spreadsheets().values().clear(
-                spreadsheetId=self.spreadsheet_id,
-                range="Dispensing_Logs!A1:Z5000"
-            ).execute()
+            with self._api_lock:
+                # Clear only columns A:J so user notes outside A:J are preserved
+                self.sheets_service.spreadsheets().values().clear(
+                    spreadsheetId=self.spreadsheet_id,
+                    range="Dispensing_Logs!A1:J"
+                ).execute()
 
-            self.sheets_service.spreadsheets().values().update(
-                spreadsheetId=self.spreadsheet_id,
-                range="Dispensing_Logs!A1",
-                valueInputOption="USER_ENTERED",
-                body={"values": all_data}
-            ).execute()
+                self.sheets_service.spreadsheets().values().update(
+                    spreadsheetId=self.spreadsheet_id,
+                    range="Dispensing_Logs!A1",
+                    valueInputOption="USER_ENTERED",
+                    body={"values": all_data}
+                ).execute()
 
-            # Format header & freeze row 1
-            self._format_sheet_tab("Dispensing_Logs", num_cols=10)
+                # Format header & freeze row 1
+                self._format_sheet_tab("Dispensing_Logs", num_cols=10)
             logger.info(f"✅ Synced {len(logs_list)} dispensing logs to Dispensing_Logs tab")
             return True, "Synced successfully"
         except Exception as e:
@@ -569,44 +591,41 @@ class PharmacyGoogleService:
 
     def append_dispensing_log(self, log_dict):
         """
-        Append a single stock deduction record to Dispensing_Logs tab in Google Sheet.
-        Uses deterministic row index from column A to guarantee data is never shifted to column J or K.
+        Append a single stock deduction record to Dispensing_Logs tab using atomic Sheets append API.
         """
         if not self.is_connected or not self.sheets_service or not self.spreadsheet_id:
             return False, "Google Sheets is not connected"
 
         row = [
-            log_dict.get("created_at", datetime.now(BANGKOK_TZ).strftime("%Y-%m-%d %H:%M:%S")),
-            log_dict.get("drug_code", ""),
-            log_dict.get("drug_name", ""),
+            self._safe_cell(log_dict.get("created_at", datetime.now(BANGKOK_TZ).strftime("%Y-%m-%d %H:%M:%S"))),
+            self._safe_cell(log_dict.get("drug_code", "")),
+            self._safe_cell(log_dict.get("drug_name", "")),
             log_dict.get("quantity", 0),
             log_dict.get("balance_before", 0),
             log_dict.get("balance_after", 0),
-            log_dict.get("channel", "WEB"),
-            log_dict.get("dispensed_by", "เจ้าหน้าที่"),
+            self._safe_cell(log_dict.get("channel", "WEB")),
+            self._safe_cell(log_dict.get("dispensed_by", "เจ้าหน้าที่")),
             log_dict.get("drive_file_link", ""),
-            log_dict.get("notes", "")
+            self._safe_cell(log_dict.get("notes", ""))
         ]
 
         try:
-            # Determine exact next row from column A
-            res = self.sheets_service.spreadsheets().values().get(
-                spreadsheetId=self.spreadsheet_id,
-                range="Dispensing_Logs!A:A"
-            ).execute()
-            existing_rows = res.get("values", [])
-            next_row = len(existing_rows) + 1
-            if next_row <= 1:
-                self._init_sheet_headers()
-                next_row = 2
+            with self._api_lock:
+                res = self.sheets_service.spreadsheets().values().get(
+                    spreadsheetId=self.spreadsheet_id,
+                    range="Dispensing_Logs!A1:A1"
+                ).execute()
+                if not res.get("values"):
+                    self._init_sheet_headers()
 
-            self.sheets_service.spreadsheets().values().update(
-                spreadsheetId=self.spreadsheet_id,
-                range=f"Dispensing_Logs!A{next_row}:J{next_row}",
-                valueInputOption="USER_ENTERED",
-                body={"values": [row]}
-            ).execute()
-            logger.info(f"✅ Appended dispensing log for {log_dict.get('drug_name')} at row {next_row}")
+                self.sheets_service.spreadsheets().values().append(
+                    spreadsheetId=self.spreadsheet_id,
+                    range="Dispensing_Logs!A:J",
+                    valueInputOption="USER_ENTERED",
+                    insertDataOption="INSERT_ROWS",
+                    body={"values": [row]}
+                ).execute()
+            logger.info(f"✅ Appended dispensing log for {log_dict.get('drug_name')}")
             if log_dict.get("log_id"):
                 database.mark_dispensing_log_synced(log_dict["log_id"])
             return True, "Log appended"
@@ -623,23 +642,25 @@ class PharmacyGoogleService:
             return None, None
 
         try:
-            # Ensure dedicated folder exists
-            folder_id = self.drive_folder_id
-            if not folder_id:
-                # Search or create folder
-                query = "name = '🏥 Pharmacy_Dispensing_Files' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
-                res = self.drive_service.files().list(q=query, fields="files(id, name)").execute()
-                files = res.get("files", [])
-                if files:
-                    folder_id = files[0]["id"]
-                else:
-                    meta = {
-                        "name": "🏥 Pharmacy_Dispensing_Files",
-                        "mimeType": "application/vnd.google-apps.folder"
-                    }
-                    folder = self.drive_service.files().create(body=meta, fields="id").execute()
-                    folder_id = folder.get("id")
-                self.drive_folder_id = folder_id
+            with self._api_lock:
+                # Ensure dedicated folder exists
+                folder_id = self.drive_folder_id
+                if not folder_id:
+                    query = "name = '🏥 Pharmacy_Dispensing_Files' and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+                    res = self.drive_service.files().list(q=query, fields="files(id, name)").execute()
+                    files = res.get("files", [])
+                    if files:
+                        folder_id = files[0]["id"]
+                    else:
+                        meta = {
+                            "name": "🏥 Pharmacy_Dispensing_Files",
+                            "mimeType": "application/vnd.google-apps.folder"
+                        }
+                        folder = self.drive_service.files().create(body=meta, fields="id").execute()
+                        folder_id = folder.get("id")
+                    self.drive_folder_id = folder_id
+                    if folder_id:
+                        database.set_app_setting("pharmacy_drive_folder_id", folder_id)
 
             media = MediaIoBaseUpload(io.BytesIO(file_bytes), mimetype=mime_type, resumable=True)
             file_metadata = {

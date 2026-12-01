@@ -609,8 +609,9 @@
             width: 37%;
             text-align: left;
             padding-left: 5px !important;
-            white-space: nowrap;
-            overflow: hidden;
+            white-space: normal;
+            word-break: break-word;
+            line-height: 1.2;
             font-size: 12px;
         }
 
@@ -619,6 +620,8 @@
             text-align: center;
             font-weight: 400;
             white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
 
         .col-qty-out {
@@ -626,6 +629,8 @@
             text-align: center;
             font-weight: 400;
             white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
 
         .col-balance {
@@ -633,12 +638,16 @@
             text-align: center;
             font-weight: 400;
             white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
 
         .col-price {
             width: 8%;
             text-align: center;
             white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
         }
 
         .col-lot-exp {
@@ -733,11 +742,11 @@
             position: fixed;
             inset: 0;
             background: rgba(15, 23, 42, 0.55);
-            z-index: 2000;
+            z-index: 10020;
             align-items: center;
             justify-content: center;
             padding: 1rem;
-            font-family: 'Anuphan', sans-serif;
+            font-family: 'Sarabun', sans-serif;
         }
         .ob-modal-overlay.active {
             display: flex;
@@ -864,7 +873,7 @@
     <div class="print-toolbar">
         <div class="toolbar-inner">
             <div class="toolbar-row-top">
-                <a href="/{% if request.args.get('code') %}?code={{ request.args.get('code') }}{% endif %}" class="btn-tool btn-outline-tool" title="กลับหน้าแดชบอร์ดหลัก">
+                <a href="/{% if request.args.get('code') %}?code={{ request.args.get('code') | urlencode }}{% endif %}" class="btn-tool btn-outline-tool" title="กลับหน้าแดชบอร์ดหลัก">
                     <i class="fas fa-arrow-left"></i> <span class="btn-text">กลับคลังยา</span><span class="btn-text-mobile">กลับ</span>
                 </a>
                 <div class="toolbar-group-actions">
@@ -883,7 +892,7 @@
             <div class="toolbar-row-filter">
                 <div class="toolbar-item-drug">
                     <label class="toolbar-label" for="selectDrug">เลือกยา:</label>
-                    <select id="selectDrug" class="toolbar-select" onchange="refreshStockCardData()" oninput="refreshStockCardData()">
+                    <select id="selectDrug" class="toolbar-select" onchange="refreshStockCardData()">
                         {% for d in drugs %}
                         <option value="{{ d.id }}" {% if selected_drug and selected_drug.id == d.id %}selected{% endif %}>
                             {{ d.name }} (คงเหลือ: {{ d.stock_qty }} {{ d.unit }})
@@ -895,11 +904,11 @@
                 <div class="toolbar-item-dates">
                     <div class="date-input-wrap">
                         <label class="toolbar-label" for="inputStartDate">ตั้งแต่วันที่:</label>
-                        <input type="date" id="inputStartDate" class="toolbar-input" value="{{ start_date }}" onchange="refreshStockCardData()" oninput="refreshStockCardData()">
+                        <input type="date" id="inputStartDate" class="toolbar-input" value="{{ start_date }}" onchange="refreshStockCardData()">
                     </div>
                     <div class="date-input-wrap">
                         <label class="toolbar-label" for="inputEndDate">ถึงวันที่:</label>
-                        <input type="date" id="inputEndDate" class="toolbar-input" value="{{ end_date }}" onchange="refreshStockCardData()" oninput="refreshStockCardData()">
+                        <input type="date" id="inputEndDate" class="toolbar-input" value="{{ end_date }}" onchange="refreshStockCardData()">
                     </div>
                 </div>
 
@@ -1008,7 +1017,7 @@
                     <td class="col-date">
                         {{ tx.date_short }}
                         {% if tx.type == 'RECEIVE' and tx.raw_id %}
-                        <a href="/?edit_stock_in={{ tx.raw_id }}{% if request.args.get('code') %}&code={{ request.args.get('code') }}{% endif %}" class="no-print stock-card-row-edit" title="แก้ไขยอดหรือวันที่รับยาเข้า"><i class="fas fa-pen"></i></a>
+                        <a href="/?edit_stock_in={{ tx.raw_id }}{% if request.args.get('code') %}&code={{ request.args.get('code') | urlencode }}{% endif %}" class="no-print stock-card-row-edit" title="แก้ไขยอดหรือวันที่รับยาเข้า"><i class="fas fa-pen"></i></a>
                         {% endif %}
                     </td>
                     <td class="col-particulars">{{ tx.particulars_html | safe }}</td>
@@ -1058,11 +1067,13 @@
             if (preset === 'this_month') {
                 startInput.value = `${y}-${m}-01`;
                 endInput.value = `${y}-${m}-${d}`;
+                if (fyEl) delete fyEl.dataset.presetFy;
             } else if (preset === 'last_30') {
                 const past = new Date();
                 past.setDate(past.getDate() - 30);
                 startInput.value = `${past.getFullYear()}-${String(past.getMonth()+1).padStart(2,'0')}-${String(past.getDate()).padStart(2,'0')}`;
                 endInput.value = `${y}-${m}-${d}`;
+                if (fyEl) delete fyEl.dataset.presetFy;
             } else if (preset === 'fiscal_year') {
                 // Thai fiscal year:
                 // Target FY (e.g. 2568 = Oct 1, 2024 to Sep 30, 2025)
@@ -1080,9 +1091,12 @@
             } else if (preset === 'all') {
                 startInput.value = '';
                 endInput.value = '';
+                if (fyEl) delete fyEl.dataset.presetFy;
             }
             refreshStockCardData();
         }
+
+        let _scAbortController = null;
 
         function refreshStockCardData() {
             const drugSelect = document.getElementById('selectDrug');
@@ -1091,6 +1105,11 @@
             const endDate = document.getElementById('inputEndDate').value;
 
             if (!drugId) return;
+
+            if (_scAbortController) {
+                try { _scAbortController.abort(); } catch (e) {}
+            }
+            _scAbortController = (typeof AbortController !== 'undefined') ? new AbortController() : null;
 
             const table = document.getElementById('ledgerTable');
             if (table) table.style.opacity = '0.35';
@@ -1104,7 +1123,7 @@
                 apiUrl += `&code=${encodeURIComponent(code)}`;
             }
 
-            fetch(apiUrl)
+            fetch(apiUrl, _scAbortController ? { signal: _scAbortController.signal } : {})
                 .then(res => {
                     if (!res.ok) {
                         throw new Error(`HTTP error! status: ${res.status}`);
@@ -1131,7 +1150,9 @@
                     }
                 })
                 .catch(err => {
+                    if (err && err.name === 'AbortError') return;
                     console.error('Fetch stock card error:', err);
+                    alert('ไม่สามารถโหลดข้อมูล Stock Card ได้ กรุณาลองใหม่อีกครั้ง');
                 })
                 .finally(() => {
                     if (table) table.style.opacity = '1';
@@ -1141,10 +1162,13 @@
         function formatDateShort(dateStr) {
             if (!dateStr) return '-';
             try {
-                const parts = dateStr.split(' ')[0].split('-');
-                const y = parseInt(parts[0], 10);
+                const parts = String(dateStr).split(' ')[0].split('-');
+                if (parts.length !== 3) return String(dateStr);
+                let y = parseInt(parts[0], 10);
                 const m = parseInt(parts[1], 10);
                 const d = parseInt(parts[2], 10);
+                if (isNaN(y) || isNaN(m) || isNaN(d)) return String(dateStr);
+                if (y > 2400) y -= 543;
                 const thaiYear = (y + 543) % 100;
                 return `${String(d).padStart(2, '0')}/${String(m).padStart(2, '0')}/${String(thaiYear).padStart(2, '0')}`;
             } catch (e) {
@@ -1203,25 +1227,22 @@
             const dosageEl = document.getElementById('metaDosageForm');
             if (dosageEl) dosageEl.innerText = drug.dosage_form || '-';
 
-            // 2. Preserve fiscal year if edited
+            // 2. Preserve fiscal year if edited or preset active
             const fyEl = document.getElementById('textFiscalYear');
+            const prevUserEdited = fyEl && fyEl.dataset.userEdited === '1';
+            const prevPresetFy = (fyEl && fyEl.dataset.presetFy) ? fyEl.dataset.presetFy : '';
             const drugFy = (d.opening_fiscal_year || (drug && drug.opening_fiscal_year) || '').trim();
             let currentFiscalYear = '';
-            if (fyEl && fyEl.dataset.userEdited === '1' && fyEl.innerText.trim()) {
+            if (prevUserEdited && fyEl.innerText.trim()) {
                 currentFiscalYear = fyEl.innerText.trim();
-            } else if (fyEl && fyEl.dataset.presetFy) {
-                currentFiscalYear = fyEl.dataset.presetFy;
+            } else if (prevPresetFy) {
+                currentFiscalYear = prevPresetFy;
             } else if (drugFy) {
                 currentFiscalYear = drugFy;
-            } else if (fyEl && fyEl.innerText.trim()) {
-                currentFiscalYear = fyEl.innerText.trim();
             } else {
                 currentFiscalYear = {{ (opening_fiscal_year | string) | tojson }};
             }
-            if (fyEl) {
-                fyEl.innerText = currentFiscalYear;
-            }
-            
+
             // Preserve signature name if edited (defaults to the configured ORG_OPENING_SIGN)
             const signEl = document.getElementById('signOpeningBalance');
             let currentSign = {{ (opening_sign | default('')) | tojson }};
@@ -1238,7 +1259,7 @@
                 : ((drug.price != null && drug.price > 0) ? Number(drug.price) : 0);
             const unitCost = (d.opening_price != null && Number(d.opening_price) > 0)
                 ? Number(d.opening_price)
-                : ((packSize > 1) ? (rawCost * packSize) : rawCost);
+                : ((d.unit_mode === 'pack' && packSize > 1) ? (rawCost * packSize) : rawCost);
             const openingBal = (d.opening_balance != null) ? Number(d.opening_balance) : 0;
             const openingPrice = (d.opening_price != null) ? Number(d.opening_price) : unitCost;
             const openingPriceFormatted = d.opening_price_formatted || (openingPrice > 0 ? formatBalanceValue(openingPrice) : '-');
@@ -1261,10 +1282,10 @@
             let html = `
                 <tr class="row-opening-balance">
                     <td colspan="4" class="col-opening-merged">
-                        ยอดยกมา จากปีงบประมาณ <span id="textFiscalYear" contenteditable="true">${currentFiscalYear}</span>
+                        ยอดยกมา จากปีงบประมาณ <span id="textFiscalYear" contenteditable="true" ${prevUserEdited ? 'data-user-edited="1"' : ''} ${prevPresetFy ? `data-preset-fy="${escapeHtml(prevPresetFy)}"` : ''}>${escapeHtml(currentFiscalYear)}</span>
                     </td>
                     <td class="col-balance" id="cellOpeningBalance" onclick="openOpeningBalanceModal()" style="cursor: pointer;" title="คลิกเพื่อแก้ไขยอดยกมา">${openingBalFormatted}</td>
-                    <td class="col-price">${openingPriceFormatted}</td>
+                    <td class="col-price" id="cellOpeningPrice">${openingPriceFormatted}</td>
                     <td class="col-lot-exp" contenteditable="true" id="cellOpeningLotExp" title="คลิกเพื่อพิมพ์/แก้ไข Lot/Exp">${openingLotExp}</td>
                     <td class="col-sign" contenteditable="true" id="signOpeningBalance" title="คลิกเพื่อพิมพ์/แก้ไขชื่อผู้ลงชื่อ">${escapeHtml(currentSign)}</td>
                 </tr>
@@ -1392,7 +1413,8 @@
             const fyEl = document.getElementById('textFiscalYear');
             const fiscalYear = (fyEl && fyEl.innerText.trim()) ? fyEl.innerText.trim() : '';
             const unitSel = document.getElementById('selectUnitMode');
-            const unitMode = (unitSel && unitSel.style.display !== 'none') ? unitSel.value : 'auto';
+            const urlUnitMode = new URLSearchParams(window.location.search).get('unit_mode') || 'auto';
+            const unitMode = (unitSel && unitSel.style.display !== 'none') ? unitSel.value : urlUnitMode;
             let exportUrl = `/api/stock-card/export-excel?drug_id=${encodeURIComponent(drugId)}&start_date=${encodeURIComponent(startDate)}&end_date=${encodeURIComponent(endDate)}&opening_sign=${encodeURIComponent(openingSign)}&fiscal_year=${encodeURIComponent(fiscalYear)}&unit_mode=${encodeURIComponent(unitMode)}`;
             if (code) {
                 exportUrl += `&code=${encodeURIComponent(code)}`;
@@ -1512,11 +1534,13 @@
         });
         document.addEventListener('DOMContentLoaded', () => {
             setTimeout(updateSheetScaling, 100);
-            const fySpan = document.getElementById('textFiscalYear');
-            if (fySpan) {
-                fySpan.addEventListener('input', function() {
-                    this.dataset.userEdited = '1';
-                    delete this.dataset.presetFy;
+            const tbody = document.getElementById('ledgerTableBody');
+            if (tbody) {
+                tbody.addEventListener('input', function(ev) {
+                    if (ev.target && ev.target.id === 'textFiscalYear') {
+                        ev.target.dataset.userEdited = '1';
+                        delete ev.target.dataset.presetFy;
+                    }
                 });
             }
             const scParams = new URLSearchParams(window.location.search);
@@ -1608,6 +1632,12 @@
             const qty = parseFloat(document.getElementById('obQtyInput').value);
             const inputUnit = document.getElementById('obUnitSelect').value || 'unit';
 
+            if (!fy) {
+                errEl.textContent = 'กรุณาระบุปีงบประมาณ';
+                errEl.style.display = 'block';
+                document.getElementById('obFiscalYearCustom')?.focus();
+                return;
+            }
             if (isNaN(qty) || qty < 0) {
                 errEl.textContent = 'กรุณากรอกจำนวนยอดยกมาที่ถูกต้อง (ไม่ติดลบ)';
                 errEl.style.display = 'block';

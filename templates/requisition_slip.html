@@ -539,16 +539,16 @@
         <table class="items-table">
             <thead>
                 <tr>
-                    <th style="width: 32px;">ลำดับ</th>
-                    <th style="width: 76px;">รหัสยา</th>
+                    <th style="width: 30px;">ลำดับ</th>
+                    <th style="width: 68px;">รหัสยา</th>
                     <th>รายการยา / ขนาดความแรง / ชื่อสามัญ</th>
-                    <th style="width: 78px;">หมวดหมู่</th>
-                    <th style="width: 50px;">จำนวน</th>
-                    <th style="width: 48px;">หน่วย</th>
-                    <th style="width: 70px;">ราคา/หน่วย</th>
-                    <th style="width: 80px;">จำนวนเงิน</th>
-                    <th style="width: 50px;">คงเหลือ</th>
-                    <th style="width: 88px;">หมายเหตุ</th>
+                    <th style="width: 66px;">หมวดหมู่</th>
+                    <th style="width: 46px;">จำนวน</th>
+                    <th style="width: 44px;">หน่วย</th>
+                    <th style="width: 62px;">ราคา/หน่วย</th>
+                    <th style="width: 68px;">จำนวนเงิน</th>
+                    <th style="width: 48px;">คงเหลือ</th>
+                    <th style="width: 72px;">หมายเหตุ</th>
                 </tr>
             </thead>
             <tbody>
@@ -678,7 +678,7 @@
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = `ใบเบิกจ่ายยา_${ '{{ requisition_no }}' }.html`;
+            a.download = 'ใบเบิกจ่ายยา_' + {{ requisition_no | tojson }} + '.html';
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);

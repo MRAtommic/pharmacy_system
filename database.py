@@ -5,6 +5,7 @@ Manages drug master, dispensing logs, categories, and audit trail.
 
 import sqlite3
 import json
+import math
 import secrets
 import logging
 import threading
@@ -22,11 +23,13 @@ def get_now_str():
     return datetime.now(BANGKOK_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 def to_num(val, default=0):
-    """Safely parse numbers without rounding or losing decimal precision."""
+    """Safely parse numbers without rounding or losing decimal precision (rejects NaN/Inf)."""
     if val is None or val == "":
         return default
     try:
         f = float(val)
+        if not math.isfinite(f):
+            return default
         return int(f) if f.is_integer() else f
     except (ValueError, TypeError):
         return default
@@ -110,22 +113,6 @@ def init_db():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_drug_lots_drug ON drug_lots(drug_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_drug_lots_exp ON drug_lots(expiry_date)")
 
-        # Migration: Ensure lot_id column in stock_in_logs and dispensing_logs
-        try:
-            conn.execute("ALTER TABLE stock_in_logs ADD COLUMN lot_id INTEGER")
-        except sqlite3.OperationalError:
-            pass
-
-        try:
-            conn.execute("ALTER TABLE dispensing_logs ADD COLUMN lot_id INTEGER")
-        except sqlite3.OperationalError:
-            pass
-
-        try:
-            conn.execute("ALTER TABLE dispensing_logs ADD COLUMN lot_number TEXT DEFAULT ''")
-        except sqlite3.OperationalError:
-            pass
-
         # Data Migration: Populate drug_lots from existing drugs if drug_lots is empty
         try:
             cur = conn.cursor()
@@ -157,6 +144,9 @@ def init_db():
                 drug_id INTEGER,
                 drug_code TEXT,
                 drug_name TEXT NOT NULL,
+                lot_id INTEGER,
+                lot_number TEXT DEFAULT '',
+                lot_allocations TEXT DEFAULT '',
                 quantity INTEGER NOT NULL,
                 balance_before INTEGER NOT NULL,
                 balance_after INTEGER NOT NULL,
@@ -172,15 +162,21 @@ def init_db():
                 void_reason TEXT DEFAULT '',
                 voided_by TEXT DEFAULT '',
                 voided_at TEXT DEFAULT '',
+                batch_id TEXT DEFAULT '',
+                unit_price REAL,
+                unit_cost REAL,
                 FOREIGN KEY (drug_id) REFERENCES drugs (id) ON DELETE SET NULL
             )
         """)
 
-        # Migration: Ensure void tracking, multi-lot allocations, and batch_id columns exist in existing dispensing_logs
-        for col, col_type in [("is_voided", "INTEGER DEFAULT 0"), ("void_reason", "TEXT DEFAULT ''"), ("voided_by", "TEXT DEFAULT ''"), ("voided_at", "TEXT DEFAULT ''"), ("batch_id", "TEXT DEFAULT ''"),
-                          ("lot_allocations", "TEXT DEFAULT ''"),
-                          # price / cost per unit AT THE TIME of dispensing (old rows stay NULL and fall back to the drug's current values)
-                          ("unit_price", "REAL"), ("unit_cost", "REAL")]:
+        # Migration: Ensure void tracking, lot_id, multi-lot allocations, and batch_id columns exist in existing dispensing_logs
+        for col, col_type in [
+            ("lot_id", "INTEGER"), ("lot_number", "TEXT DEFAULT ''"),
+            ("is_voided", "INTEGER DEFAULT 0"), ("void_reason", "TEXT DEFAULT ''"),
+            ("voided_by", "TEXT DEFAULT ''"), ("voided_at", "TEXT DEFAULT ''"),
+            ("batch_id", "TEXT DEFAULT ''"), ("lot_allocations", "TEXT DEFAULT ''"),
+            ("unit_price", "REAL"), ("unit_cost", "REAL"),
+        ]:
             try:
                 conn.execute(f"ALTER TABLE dispensing_logs ADD COLUMN {col} {col_type}")
             except sqlite3.OperationalError:
@@ -200,12 +196,6 @@ def init_db():
                 FOREIGN KEY (drug_id) REFERENCES drugs (id) ON DELETE SET NULL
             )
         """)
-
-        # Migration: Ensure is_staff column exists in line_subscribers
-        try:
-            conn.execute("ALTER TABLE line_subscribers ADD COLUMN is_staff INTEGER DEFAULT 0")
-        except sqlite3.OperationalError:
-            pass
 
         # Table: Categories
         conn.execute("""
@@ -233,10 +223,15 @@ def init_db():
                 target_type TEXT DEFAULT 'user',
                 display_name TEXT DEFAULT '',
                 is_active INTEGER DEFAULT 1,
+                is_staff INTEGER DEFAULT 0,
                 created_at TEXT,
                 last_active TEXT
             )
         """)
+        try:
+            conn.execute("ALTER TABLE line_subscribers ADD COLUMN is_staff INTEGER DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
 
         # Table: Stock In / Receiving Logs (Batch & Lot Management)
         conn.execute("""
@@ -246,6 +241,7 @@ def init_db():
                 drug_code TEXT,
                 drug_name TEXT NOT NULL,
                 lot_number TEXT,
+                lot_id INTEGER,
                 quantity INTEGER NOT NULL,
                 balance_before INTEGER NOT NULL,
                 balance_after INTEGER NOT NULL,
@@ -256,6 +252,10 @@ def init_db():
                 received_by TEXT DEFAULT 'เภสัชกร/เจ้าหน้าที่',
                 notes TEXT,
                 created_at TEXT NOT NULL,
+                is_voided INTEGER DEFAULT 0,
+                void_reason TEXT,
+                voided_by TEXT,
+                voided_at TEXT,
                 FOREIGN KEY (drug_id) REFERENCES drugs (id) ON DELETE SET NULL
             )
         """)
@@ -266,6 +266,15 @@ def init_db():
             cur.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='stock_in_logs'")
             row = cur.fetchone()
             if row and ("ON DELETE CASCADE" in row[0] or "drug_id INTEGER NOT NULL" in row[0]):
+                cur.execute("PRAGMA table_info(stock_in_logs)")
+                old_cols = [c[1] for c in cur.fetchall()]
+                base_cols = [
+                    "id", "drug_id", "drug_code", "drug_name", "lot_number", "quantity",
+                    "balance_before", "balance_after", "cost_per_unit", "total_cost",
+                    "supplier", "expiry_date", "received_by", "notes", "created_at",
+                ]
+                extra_cols = [c for c in ("lot_id", "is_voided", "void_reason", "voided_by", "voided_at") if c in old_cols]
+                copy_cols = ", ".join(base_cols + extra_cols)
                 conn.execute("PRAGMA foreign_keys = OFF")
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS stock_in_logs_migrated (
@@ -274,6 +283,7 @@ def init_db():
                         drug_code TEXT,
                         drug_name TEXT NOT NULL,
                         lot_number TEXT,
+                        lot_id INTEGER,
                         quantity INTEGER NOT NULL,
                         balance_before INTEGER NOT NULL,
                         balance_after INTEGER NOT NULL,
@@ -284,15 +294,19 @@ def init_db():
                         received_by TEXT DEFAULT 'เภสัชกร/เจ้าหน้าที่',
                         notes TEXT,
                         created_at TEXT NOT NULL,
+                        is_voided INTEGER DEFAULT 0,
+                        void_reason TEXT,
+                        voided_by TEXT,
+                        voided_at TEXT,
                         FOREIGN KEY (drug_id) REFERENCES drugs (id) ON DELETE SET NULL
                     )
                 """)
-                conn.execute("INSERT INTO stock_in_logs_migrated SELECT * FROM stock_in_logs")
+                conn.execute(f"INSERT INTO stock_in_logs_migrated ({copy_cols}) SELECT {copy_cols} FROM stock_in_logs")
                 conn.execute("DROP TABLE stock_in_logs")
                 conn.execute("ALTER TABLE stock_in_logs_migrated RENAME TO stock_in_logs")
                 conn.execute("PRAGMA foreign_keys = ON")
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"Error migrating stock_in_logs FK constraint: {e}")
 
         # Indexes for fast search
         conn.execute("CREATE INDEX IF NOT EXISTS idx_drugs_name ON drugs(name)")
@@ -303,21 +317,22 @@ def init_db():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_in_created ON stock_in_logs(created_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_in_drug ON stock_in_logs(drug_id)")
 
-        # Migration: Add void tracking columns to stock_in_logs if missing
+        # Migration: Add lot_id and void tracking columns to stock_in_logs if missing
         try:
             cur = conn.cursor()
             cur.execute("PRAGMA table_info(stock_in_logs)")
             existing_stock_in_cols = [c[1] for c in cur.fetchall()]
-            if "is_voided" not in existing_stock_in_cols:
-                conn.execute("ALTER TABLE stock_in_logs ADD COLUMN is_voided INTEGER DEFAULT 0")
-            if "void_reason" not in existing_stock_in_cols:
-                conn.execute("ALTER TABLE stock_in_logs ADD COLUMN void_reason TEXT")
-            if "voided_by" not in existing_stock_in_cols:
-                conn.execute("ALTER TABLE stock_in_logs ADD COLUMN voided_by TEXT")
-            if "voided_at" not in existing_stock_in_cols:
-                conn.execute("ALTER TABLE stock_in_logs ADD COLUMN voided_at TEXT")
+            for col_name, col_def in (
+                ("lot_id", "INTEGER"),
+                ("is_voided", "INTEGER DEFAULT 0"),
+                ("void_reason", "TEXT"),
+                ("voided_by", "TEXT"),
+                ("voided_at", "TEXT"),
+            ):
+                if col_name not in existing_stock_in_cols:
+                    conn.execute(f"ALTER TABLE stock_in_logs ADD COLUMN {col_name} {col_def}")
         except Exception as e:
-            logger.warning(f"Error migrating stock_in_logs void columns: {e}")
+            logger.warning(f"Error migrating stock_in_logs columns: {e}")
 
         # Table: Authenticated Users (Google OAuth login)
         conn.execute("""
@@ -679,113 +694,129 @@ def sync_drug_master_fefo(drug_id, conn=None):
 
 def update_lot(lot_id, lot_number=None, stock_qty=None, expiry_date=None, cost_per_unit=None, notes=None, adjusted_by=""):
     """
-    Update an existing drug lot record and synchronize the parent drug master (stock_qty, FEFO lot/expiry).
+    Update an existing drug lot record atomically and synchronize the parent drug master (stock_qty, FEFO lot/expiry).
     """
-    conn = get_db()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM drug_lots WHERE id = ?", (lot_id,))
-        lot = cur.fetchone()
-        if not lot:
-            return {"ok": False, "error": "ไม่พบข้อมูลล็อตยา"}
-        lot = dict(lot)
-        drug_id = lot["drug_id"]
-
-        # Fetch drug code to recalculate qr_payload if lot_number changes
-        cur.execute("SELECT code FROM drugs WHERE id = ?", (drug_id,))
-        drug_row = cur.fetchone()
-        drug_code = drug_row["code"] if drug_row else ""
-
-        new_lot_number = lot["lot_number"] if lot_number is None else str(lot_number).strip()
-        if not new_lot_number:
-            return {"ok": False, "error": "กรุณาระบุเลขล็อต"}
-
-        # Check unique constraint on (drug_id, lot_number) for other lots
-        cur.execute("SELECT id FROM drug_lots WHERE drug_id = ? AND lot_number = ? AND id != ?", (drug_id, new_lot_number, lot_id))
-        if cur.fetchone():
-            return {"ok": False, "error": f"เลขล็อต '{new_lot_number}' ซ้ำกับล็อตอื่นของยานี้"}
-
+    with _db_write_lock:
+        conn = get_db()
         try:
-            if stock_qty is None:
-                new_stock_qty = lot["stock_qty"]
-            else:
-                f_qty = float(stock_qty)
-                if f_qty < 0:
-                    return {"ok": False, "error": "จำนวนคงเหลือต้องไม่ต่ำกว่า 0"}
-                new_stock_qty = int(f_qty) if f_qty.is_integer() else f_qty
-        except (ValueError, TypeError):
-            return {"ok": False, "error": "จำนวนคงเหลือต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป"}
+            with conn:
+                cur = conn.cursor()
+                cur.execute("SELECT * FROM drug_lots WHERE id = ?", (lot_id,))
+                lot = cur.fetchone()
+                if not lot:
+                    return {"ok": False, "error": "ไม่พบข้อมูลล็อตยา"}
+                lot = dict(lot)
+                drug_id = lot["drug_id"]
 
-        new_expiry = lot["expiry_date"] if expiry_date is None else (str(expiry_date).strip() if expiry_date else "")
-        try:
-            new_cost = lot["cost_per_unit"] if cost_per_unit is None else (float(cost_per_unit) if cost_per_unit not in ("", None) else 0.0)
-        except (ValueError, TypeError):
-            new_cost = lot["cost_per_unit"]
-        new_notes = lot["notes"] if notes is None else (str(notes).strip() if notes else "")
+                # Fetch drug code to recalculate qr_payload if lot_number changes
+                cur.execute("SELECT code FROM drugs WHERE id = ?", (drug_id,))
+                drug_row = cur.fetchone()
+                drug_code = drug_row["code"] if drug_row else ""
 
-        qr_payload = f"{drug_code}#{new_lot_number}"
-        now = get_now_str()
+                new_lot_number = lot["lot_number"] if lot_number is None else str(lot_number).strip()
+                if not new_lot_number:
+                    return {"ok": False, "error": "กรุณาระบุเลขล็อต"}
 
-        cur.execute("""
-            UPDATE drug_lots
-            SET lot_number = ?, stock_qty = ?, expiry_date = ?, cost_per_unit = ?, notes = ?, qr_payload = ?, updated_at = ?
-            WHERE id = ?
-        """, (new_lot_number, new_stock_qty, new_expiry, new_cost, new_notes, qr_payload, now, lot_id))
+                # Check unique constraint on (drug_id, lot_number) for other lots
+                cur.execute("SELECT id FROM drug_lots WHERE drug_id = ? AND lot_number = ? AND id != ?", (drug_id, new_lot_number, lot_id))
+                if cur.fetchone():
+                    return {"ok": False, "error": f"เลขล็อต '{new_lot_number}' ซ้ำกับล็อตอื่นของยานี้"}
 
-        # A manual change of the lot quantity must be visible in the stock card
-        delta = float(new_stock_qty) - float(lot["stock_qty"] or 0)
-        if abs(delta) > 1e-9:
-            cur.execute("""
-                INSERT INTO stock_adjustments (drug_id, lot_id, lot_number, quantity_delta, reason, adjusted_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (drug_id, lot_id, new_lot_number, delta, "แก้ไขจำนวนในล็อต", adjusted_by or "", now))
+                try:
+                    if stock_qty is None:
+                        new_stock_qty = lot["stock_qty"]
+                    else:
+                        f_qty = float(stock_qty)
+                        if not math.isfinite(f_qty) or f_qty < 0:
+                            return {"ok": False, "error": "จำนวนคงเหลือต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป"}
+                        new_stock_qty = int(f_qty) if f_qty.is_integer() else f_qty
+                except (ValueError, TypeError):
+                    return {"ok": False, "error": "จำนวนคงเหลือต้องเป็นตัวเลขตั้งแต่ 0 ขึ้นไป"}
 
-        # Synchronize drug master record
-        sync_drug_master_fefo(drug_id, conn=conn)
+                new_expiry = lot["expiry_date"] if expiry_date is None else (str(expiry_date).strip() if expiry_date else "")
+                try:
+                    if cost_per_unit is None:
+                        new_cost = lot["cost_per_unit"]
+                    elif cost_per_unit in ("", None):
+                        new_cost = 0.0
+                    else:
+                        f_c = float(cost_per_unit)
+                        if not math.isfinite(f_c) or f_c < 0:
+                            return {"ok": False, "error": "ราคาทุนต่อหน่วยต้องไม่ติดลบ"}
+                        new_cost = f_c
+                except (ValueError, TypeError):
+                    new_cost = lot["cost_per_unit"]
+                new_notes = lot["notes"] if notes is None else (str(notes).strip() if notes else "")
 
-        conn.commit()
-        return {"ok": True, "lot_id": lot_id, "drug_id": drug_id, "message": "อัปเดตข้อมูลล็อตเรียบร้อยแล้ว"}
-    except Exception as e:
-        logger.error(f"Error updating lot {lot_id}: {e}")
-        return {"ok": False, "error": str(e)}
-    finally:
-        conn.close()
+                qr_payload = f"{drug_code}#{new_lot_number}"
+                now = get_now_str()
+
+                cur.execute("""
+                    UPDATE drug_lots
+                    SET lot_number = ?, stock_qty = ?, expiry_date = ?, cost_per_unit = ?, notes = ?, qr_payload = ?, updated_at = ?
+                    WHERE id = ?
+                """, (new_lot_number, new_stock_qty, new_expiry, new_cost, new_notes, qr_payload, now, lot_id))
+
+                # A manual change of the lot quantity must be visible in the stock card
+                delta = float(new_stock_qty) - float(lot["stock_qty"] or 0)
+                if abs(delta) > 1e-9:
+                    cur.execute("""
+                        INSERT INTO stock_adjustments (drug_id, lot_id, lot_number, quantity_delta, reason, adjusted_by, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (drug_id, lot_id, new_lot_number, delta, "แก้ไขจำนวนในล็อต", adjusted_by or "", now))
+
+                # Synchronize drug master record & weighted cost
+                sync_drug_master_fefo(drug_id, conn=conn)
+                _recalc_drug_weighted_cost_in_tx(cur, drug_id, now_str=now)
+                _recompute_drug_log_balances_in_tx(cur, drug_id)
+
+            return {"ok": True, "lot_id": lot_id, "drug_id": drug_id, "message": "อัปเดตข้อมูลล็อตเรียบร้อยแล้ว"}
+        except Exception as e:
+            conn.rollback()
+            logger.error(f"Error updating lot {lot_id}: {e}")
+            return {"ok": False, "error": str(e)}
+        finally:
+            conn.close()
 
 def delete_lot(lot_id, adjusted_by=""):
     """
-    Delete a lot and synchronize parent drug master.
+    Delete a lot atomically and synchronize parent drug master.
     """
-    conn = get_db()
-    try:
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM drug_lots WHERE id = ?", (lot_id,))
-        lot = cur.fetchone()
-        if not lot:
-            return {"ok": False, "error": "ไม่พบข้อมูลล็อตยา"}
-        lot = dict(lot)
-        drug_id = lot["drug_id"]
+    with _db_write_lock:
+        conn = get_db()
+        try:
+            with conn:
+                cur = conn.cursor()
+                cur.execute("SELECT * FROM drug_lots WHERE id = ?", (lot_id,))
+                lot = cur.fetchone()
+                if not lot:
+                    return {"ok": False, "error": "ไม่พบข้อมูลล็อตยา"}
+                lot = dict(lot)
+                drug_id = lot["drug_id"]
 
-        # Check total lots of this drug
-        cur.execute("SELECT COUNT(*) FROM drug_lots WHERE drug_id = ?", (drug_id,))
-        total_lots = cur.fetchone()[0]
-        if total_lots <= 1:
-            return {"ok": False, "error": "ไม่สามารถลบล็อตสุดท้ายได้ (ยาต้องมีอย่างน้อย 1 ล็อต หากไม่ต้องการใช้ยานี้ ให้ลบที่ตัวยา)"}
+                # Check total lots of this drug
+                cur.execute("SELECT COUNT(*) FROM drug_lots WHERE drug_id = ?", (drug_id,))
+                total_lots = cur.fetchone()[0]
+                if total_lots <= 1:
+                    return {"ok": False, "error": "ไม่สามารถลบล็อตสุดท้ายได้ (ยาต้องมีอย่างน้อย 1 ล็อต หากไม่ต้องการใช้ยานี้ ให้ลบที่ตัวยา)"}
 
-        if float(lot.get("stock_qty") or 0) > 0:
-            cur.execute("""
-                INSERT INTO stock_adjustments (drug_id, lot_id, lot_number, quantity_delta, reason, adjusted_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (drug_id, lot_id, lot.get("lot_number") or "", -float(lot["stock_qty"]), "ลบล็อต", adjusted_by or "", get_now_str()))
+                if float(lot.get("stock_qty") or 0) > 0:
+                    cur.execute("""
+                        INSERT INTO stock_adjustments (drug_id, lot_id, lot_number, quantity_delta, reason, adjusted_by, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (drug_id, lot_id, lot.get("lot_number") or "", -float(lot["stock_qty"]), "ลบล็อต", adjusted_by or "", get_now_str()))
 
-        cur.execute("DELETE FROM drug_lots WHERE id = ?", (lot_id,))
-        sync_drug_master_fefo(drug_id, conn=conn)
-        conn.commit()
-        return {"ok": True, "drug_id": drug_id, "message": "ลบล็อตยาเรียบร้อยแล้ว"}
-    except Exception as e:
-        logger.error(f"Error deleting lot {lot_id}: {e}")
-        return {"ok": False, "error": str(e)}
-    finally:
-        conn.close()
+                cur.execute("DELETE FROM drug_lots WHERE id = ?", (lot_id,))
+                sync_drug_master_fefo(drug_id, conn=conn)
+                _recalc_drug_weighted_cost_in_tx(cur, drug_id, now_str=get_now_str())
+                _recompute_drug_log_balances_in_tx(cur, drug_id)
+            return {"ok": True, "drug_id": drug_id, "message": "ลบล็อตยาเรียบร้อยแล้ว"}
+        except Exception as e:
+            conn.rollback()
+            logger.error(f"Error deleting lot {lot_id}: {e}")
+            return {"ok": False, "error": str(e)}
+        finally:
+            conn.close()
 
 def get_all_drugs(search_query=None, category=None, low_stock_only=False, expiring_soon_days=None):
     """Fetch drugs with optional search, expiration filters, and attached active lots."""
@@ -976,7 +1007,7 @@ def add_drug(data):
             data.get("category", "ทั่วไป"),
             data.get("dosage_form", "เม็ด (Tablet)"),
             data.get("strength", "").strip(),
-            to_num(data.get("stock_qty"), 0),
+            to_num(data.get("stock_qty"), 0) if to_num(data.get("stock_qty"), 0) >= 0 else (_ for _ in ()).throw(ValueError("จำนวนคงเหลือเริ่มต้นต้องไม่ติดลบ")),
             data.get("unit", "เม็ด").strip(),
             to_num(data.get("min_threshold"), 10),
             float(data.get("price") or 0.0),
@@ -1164,6 +1195,38 @@ def delete_drug(drug_id):
 # Stock Dispensing & Deduction Flow (Atomic Transaction)
 # ─────────────────────────────────────────────────────────────
 
+def _adjust_drug_lots_delta_in_tx(cursor, drug_id, delta_qty, now_str):
+    """Apply a positive or negative stock delta across active lots so sum(drug_lots) stays aligned with drugs.stock_qty."""
+    if not drug_id or abs(float(delta_qty or 0)) <= 1e-9:
+        return
+    cursor.execute("SELECT COUNT(*) FROM drug_lots WHERE drug_id = ? AND is_active = 1", (drug_id,))
+    if (cursor.fetchone()[0] or 0) == 0:
+        return
+    if delta_qty > 0:
+        cursor.execute("""
+            SELECT id FROM drug_lots
+            WHERE drug_id = ? AND is_active = 1
+            ORDER BY CASE WHEN expiry_date IS NULL OR expiry_date = '' THEN 1 ELSE 0 END, expiry_date ASC, id ASC
+            LIMIT 1
+        """, (drug_id,))
+        r = cursor.fetchone()
+        if r:
+            cursor.execute("UPDATE drug_lots SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ?", (_clean_num(delta_qty), now_str, r[0]))
+    else:
+        rem = abs(float(delta_qty))
+        cursor.execute("""
+            SELECT id, stock_qty FROM drug_lots
+            WHERE drug_id = ? AND is_active = 1 AND stock_qty > 0
+            ORDER BY CASE WHEN expiry_date IS NULL OR expiry_date = '' THEN 1 ELSE 0 END, expiry_date ASC, id ASC
+        """, (drug_id,))
+        for r in cursor.fetchall():
+            if rem <= 1e-9:
+                break
+            take = min(float(r[1]), rem)
+            cursor.execute("UPDATE drug_lots SET stock_qty = MAX(0, stock_qty - ?), updated_at = ? WHERE id = ?", (_clean_num(take), now_str, r[0]))
+            rem = round(rem - take, 6)
+
+
 def _deduct_drug_lots_in_tx(cursor, drug_id, qty, now, lot_id=None):
     """Deduct qty from a specific lot or FEFO active lots inside an active transaction."""
     target_lot_id = None
@@ -1171,15 +1234,15 @@ def _deduct_drug_lots_in_tx(cursor, drug_id, qty, now, lot_id=None):
     allocations = []
 
     if lot_id:
-        cursor.execute("SELECT * FROM drug_lots WHERE id = ? AND drug_id = ?", (int(lot_id), drug_id))
+        cursor.execute("SELECT * FROM drug_lots WHERE id = ? AND drug_id = ? AND is_active = 1", (int(lot_id), drug_id))
         lot_row = cursor.fetchone()
         if not lot_row:
             return None, None, None, f"ไม่พบข้อมูลล็อตยา #{lot_id} สำหรับยานี้"
         lot_dict = dict(lot_row)
-        if float(lot_dict.get("stock_qty") or 0) < qty:
+        if float(lot_dict.get("stock_qty") or 0) + 1e-9 < qty:
             return None, None, None, ("LOT_INSUFFICIENT", lot_dict)
         q_clean = _clean_num(qty)
-        cursor.execute("UPDATE drug_lots SET stock_qty = stock_qty - ?, updated_at = ? WHERE id = ?", (q_clean, now, lot_dict["id"]))
+        cursor.execute("UPDATE drug_lots SET stock_qty = MAX(0, stock_qty - ?), updated_at = ? WHERE id = ?", (q_clean, now, lot_dict["id"]))
         target_lot_id = lot_dict["id"]
         target_lot_number = lot_dict["lot_number"]
         allocations.append({"lot_id": target_lot_id, "lot_number": target_lot_number, "qty": q_clean})
@@ -1208,6 +1271,8 @@ def _deduct_drug_lots_in_tx(cursor, drug_id, qty, now, lot_id=None):
         allocations.append({"lot_id": al["id"], "lot_number": al["lot_number"], "qty": take_clean})
         if rem <= 1e-9:
             break
+    if active_lots and rem > 1e-9:
+        return None, None, None, f"ยอดรวมในล็อตยาที่เปิดใช้งานไม่เพียงพอสำหรับการตัด {_clean_num(qty)} หน่วย"
     target_lot_number = ", ".join(lot_names)
     return target_lot_id, target_lot_number, allocations, None
 
@@ -1222,7 +1287,7 @@ def deduct_stock(drug_id_or_code, quantity, channel="WEB_MANUAL", dispensed_by="
     """
     try:
         qty_num = float(quantity)
-        if qty_num <= 0:
+        if not math.isfinite(qty_num) or qty_num <= 0:
             return False, "จำนวนที่ตัดต้องมากกว่า 0"
         qty = int(qty_num) if qty_num.is_integer() else qty_num
     except (ValueError, TypeError):
@@ -1234,14 +1299,7 @@ def deduct_stock(drug_id_or_code, quantity, channel="WEB_MANUAL", dispensed_by="
         conn = get_db()
         cursor = conn.cursor()
         now = get_now_str()
-        log_created_at = now
-        if created_at and str(created_at).strip():
-            c_at = str(created_at).strip().replace("T", " ")
-            if len(c_at) == 10:
-                c_at = f"{c_at} {now[11:]}"
-            elif len(c_at) == 16:
-                c_at = f"{c_at}:00"
-            log_created_at = c_at
+        log_created_at = _normalize_timestamp(created_at, now) if (created_at and str(created_at).strip()) else now
 
         try:
             with conn:
@@ -1394,21 +1452,18 @@ def deduct_stock_batch(items, channel="WEB_RX_CART", dispensed_by="เจ้า�
 
     # Validate each item structure & positive quantities
     cleaned_items = []
-    demand_by_drug = {}
-
     for idx, item in enumerate(items, start=1):
         drug_ref = item.get("drug_id") or item.get("code") or item.get("drug_code")
         if not drug_ref:
             return False, f"รายการที่ {idx}: ไม่ได้ระบุรหัสยา"
         try:
             qty_val = float(item.get("quantity", 0))
-            if qty_val <= 0:
+            if not math.isfinite(qty_val) or qty_val <= 0:
                 return False, f"รายการที่ {idx}: จำนวนที่ตัดต้องมากกว่า 0"
             item_qty = int(qty_val) if qty_val.is_integer() else qty_val
         except (ValueError, TypeError):
             return False, f"รายการที่ {idx}: จำนวนที่ตัดต้องเป็นตัวเลขมากกว่า 0"
 
-        demand_by_drug[str(drug_ref)] = demand_by_drug.get(str(drug_ref), 0.0) + item_qty
         cleaned_items.append({
             "drug_ref": drug_ref,
             "quantity": item_qty,
@@ -1420,36 +1475,37 @@ def deduct_stock_batch(items, channel="WEB_RX_CART", dispensed_by="เจ้า�
         conn = get_db()
         cursor = conn.cursor()
         now = get_now_str()
-        log_created_at = now
-        if created_at and str(created_at).strip():
-            c_at = str(created_at).strip().replace("T", " ")
-            if len(c_at) == 10:
-                c_at = f"{c_at} {now[11:]}"
-            elif len(c_at) == 16:
-                c_at = f"{c_at}:00"
-            log_created_at = c_at
+        log_created_at = _normalize_timestamp(created_at, now) if (created_at and str(created_at).strip()) else now
         batch_id = f"RX-{datetime.now(BANGKOK_TZ).strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(2).upper()}"
 
         try:
             with conn:
-                # 1. Pre-validate all drugs, total available stock, and any explicit lot demands
+                # 1. Pre-validate all drugs by canonical drug_id so mixed id/code references aggregate together
                 resolved_drugs = {}
-                for drug_ref, total_needed in demand_by_drug.items():
-                    if str(drug_ref).isdigit():
-                        cursor.execute("SELECT * FROM drugs WHERE id = ?", (int(drug_ref),))
-                    else:
-                        cursor.execute("SELECT * FROM drugs WHERE UPPER(code) = UPPER(?) OR LOWER(name) = LOWER(?)", (str(drug_ref).strip(), str(drug_ref).strip()))
-                    row = cursor.fetchone()
-                    if not row:
-                        conn.rollback()
-                        return False, f"ไม่พบข้อมูลยาในระบบ: {drug_ref}"
-                    drug_dict = dict(row)
+                demand_by_id = {}
+                for it in cleaned_items:
+                    ref_key = str(it["drug_ref"])
+                    if ref_key not in resolved_drugs:
+                        if ref_key.isdigit():
+                            cursor.execute("SELECT * FROM drugs WHERE id = ?", (int(ref_key),))
+                        else:
+                            cursor.execute("SELECT * FROM drugs WHERE UPPER(code) = UPPER(?) OR LOWER(name) = LOWER(?)", (ref_key.strip(), ref_key.strip()))
+                        row = cursor.fetchone()
+                        if not row:
+                            conn.rollback()
+                            return False, f"ไม่พบข้อมูลยาในระบบ: {it['drug_ref']}"
+                        resolved_drugs[ref_key] = dict(row)
+                    did = resolved_drugs[ref_key]["id"]
+                    demand_by_id[did] = round(demand_by_id.get(did, 0.0) + float(it["quantity"]), 6)
+
+                drugs_by_id = {d["id"]: d for d in resolved_drugs.values()}
+                for did, total_needed in demand_by_id.items():
+                    drug_dict = drugs_by_id[did]
                     cur_stock_val = float(drug_dict.get("stock_qty") or 0.0)
                     cur_stock = int(cur_stock_val) if cur_stock_val.is_integer() else cur_stock_val
-                    if cur_stock < total_needed:
+                    if cur_stock + 1e-9 < total_needed:
                         conn.rollback()
-                        return False, f"สต็อกไม่เพียงพอ! ยา '{drug_dict['name']}' ในคลังมี {cur_stock} {drug_dict['unit']} (ใบสั่งยานี้ต้องการรวม {total_needed} {drug_dict['unit']})"
-                    resolved_drugs[str(drug_ref)] = drug_dict
+                        return False, f"สต็อกไม่เพียงพอ! ยา '{drug_dict['name']}' ในคลังมี {cur_stock} {drug_dict['unit']} (ใบสั่งยานี้ต้องการรวม {_clean_num(total_needed)} {drug_dict['unit']})"
 
                 # 2. Perform atomic deductions & insert dispensing logs
                 dispensed_results = []
@@ -1463,19 +1519,15 @@ def deduct_stock_batch(items, channel="WEB_RX_CART", dispensed_by="เจ้า�
                     item_note = it["notes"] or notes
                     item_lot_id = it.get("lot_id")
 
-                    # Check explicit lot if requested and fall back to FEFO only when no specific lot given
-                    use_lot_id = None
-                    if item_lot_id:
-                        cursor.execute("SELECT id, stock_qty FROM drug_lots WHERE id = ? AND drug_id = ?", (int(item_lot_id), d_id))
-                        l_row = cursor.fetchone()
-                        if l_row and float(l_row["stock_qty"] or 0) >= q:
-                            use_lot_id = int(item_lot_id)
-
+                    use_lot_id = int(item_lot_id) if item_lot_id else None
                     target_lot_id, target_lot_number, allocations, lot_err = _deduct_drug_lots_in_tx(
                         cursor, d_id, q, now, lot_id=use_lot_id
                     )
                     if lot_err:
                         conn.rollback()
+                        if isinstance(lot_err, tuple) and lot_err[0] == "LOT_INSUFFICIENT":
+                            ld = lot_err[1]
+                            return False, f"ล็อต '{ld['lot_number']}' มียาคงเหลือเพียง {ld['stock_qty']} {drug_dict['unit']} (ไม่พอตัด {q} {drug_dict['unit']})"
                         return False, str(lot_err)
 
                     cursor.execute("""
@@ -1644,6 +1696,10 @@ def get_dispensing_logs(limit=100, drug_id=None, date_filter=None, channel_filte
         query += " AND dispensing_logs.drug_id = ?"
         params.append(drug_id)
 
+    start_date = normalize_ymd(start_date)
+    end_date = normalize_ymd(end_date)
+    date_filter = normalize_ymd(date_filter) or date_filter
+
     if start_date and end_date:
         query += " AND dispensing_logs.created_at >= ? AND dispensing_logs.created_at <= ?"
         params.append(f"{start_date} 00:00:00")
@@ -1759,11 +1815,16 @@ def void_dispensing_log(log_id, reason="ยกเลิกรายการจ�
 
                 # 1. Restore stock to original drug lots & master if drug still exists
                 new_stock = None
+                restored_qty = 0.0
                 for alloc in allocs:
                     cursor.execute(
-                        "UPDATE drug_lots SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ?",
+                        "UPDATE drug_lots SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ? AND is_active = 1",
                         (alloc["qty"], now, alloc["lot_id"])
                     )
+                    if cursor.rowcount > 0:
+                        restored_qty += float(alloc["qty"] or 0)
+                if drug_id and float(qty) - restored_qty > 1e-9:
+                    _adjust_drug_lots_delta_in_tx(cursor, drug_id, float(qty) - restored_qty, now)
 
                 if drug_id:
                     cursor.execute("""
@@ -1877,7 +1938,10 @@ def update_dispensing_log(log_id, quantity=None, patient_name=None, dispensed_by
                                     else:
                                         allocs.append({"lot_id": pl_row["id"], "lot_number": pl_row["lot_number"], "qty": take_clean})
                             if rem > 1e-9:
-                                _, _, extra_allocs, _ = _deduct_drug_lots_in_tx(cursor, drug_id, rem, now_str, lot_id=None)
+                                _, _, extra_allocs, lot_err = _deduct_drug_lots_in_tx(cursor, drug_id, rem, now_str, lot_id=None)
+                                if lot_err:
+                                    conn.rollback()
+                                    return False, str(lot_err[1] if isinstance(lot_err, tuple) else lot_err)
                                 for ea in (extra_allocs or []):
                                     hit = next((a for a in allocs if a["lot_id"] == ea["lot_id"]), None)
                                     if hit:
@@ -1891,18 +1955,13 @@ def update_dispensing_log(log_id, quantity=None, patient_name=None, dispensed_by
                                     break
                                 take_back = min(float(a["qty"]), restore_rem)
                                 take_back_clean = _clean_num(take_back)
-                                cursor.execute("UPDATE drug_lots SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ?", (take_back_clean, now_str, a["lot_id"]))
-                                a["qty"] = _clean_num(float(a["qty"]) - float(take_back_clean))
-                                restore_rem = round(restore_rem - float(take_back_clean), 6)
+                                cursor.execute("UPDATE drug_lots SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ? AND is_active = 1", (take_back_clean, now_str, a["lot_id"]))
+                                if cursor.rowcount > 0:
+                                    a["qty"] = _clean_num(float(a["qty"]) - float(take_back_clean))
+                                    restore_rem = round(restore_rem - float(take_back_clean), 6)
                             allocs = [a for a in allocs if float(a.get("qty") or 0) > 1e-9]
                             if restore_rem > 1e-9:
-                                fallback_lid = lot_id
-                                if not fallback_lid:
-                                    cursor.execute("SELECT id FROM drug_lots WHERE drug_id = ? AND is_active = 1 ORDER BY id ASC LIMIT 1", (drug_id,))
-                                    fr = cursor.fetchone()
-                                    fallback_lid = fr[0] if fr else None
-                                if fallback_lid:
-                                    cursor.execute("UPDATE drug_lots SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ?", (_clean_num(restore_rem), now_str, fallback_lid))
+                                _adjust_drug_lots_delta_in_tx(cursor, drug_id, restore_rem, now_str)
 
                         cursor.execute("""
                             UPDATE drugs 
@@ -1924,11 +1983,7 @@ def update_dispensing_log(log_id, quantity=None, patient_name=None, dispensed_by
                 new_created_at = old_log["created_at"] if created_at is None else str(created_at).strip()
 
                 if new_created_at:
-                    new_created_at = new_created_at.replace("T", " ")
-                    if len(new_created_at) == 10:
-                        new_created_at = f"{new_created_at} {now_str[11:]}"
-                    elif len(new_created_at) == 16:
-                        new_created_at = f"{new_created_at}:00"
+                    new_created_at = _normalize_timestamp(new_created_at, now_str)
 
                 new_balance_after = _clean_num(old_log["balance_before"] - new_qty)
 
@@ -2055,7 +2110,7 @@ def stock_in(drug_id_or_code, quantity, lot_number="", cost_per_unit=None, expir
     """
     try:
         qty_num = float(quantity)
-        if qty_num <= 0:
+        if not math.isfinite(qty_num) or qty_num <= 0:
             return False, "จำนวนที่รับเข้าต้องมากกว่า 0"
         qty = int(qty_num) if qty_num.is_integer() else qty_num
     except (ValueError, TypeError):
@@ -2067,14 +2122,7 @@ def stock_in(drug_id_or_code, quantity, lot_number="", cost_per_unit=None, expir
         conn = get_db()
         cursor = conn.cursor()
         now = get_now_str()
-        log_created_at = str(created_at or "").strip().replace("T", " ")
-        if log_created_at:
-            if len(log_created_at) == 10:
-                log_created_at = f"{log_created_at} {now[11:]}"
-            elif len(log_created_at) == 16:
-                log_created_at = f"{log_created_at}:00"
-        else:
-            log_created_at = now
+        log_created_at = _normalize_timestamp(created_at, now) if (created_at and str(created_at).strip()) else now
 
         try:
             with conn:
@@ -2123,11 +2171,17 @@ def stock_in(drug_id_or_code, quantity, lot_number="", cost_per_unit=None, expir
 
                 lot_no = lot_number.strip() if lot_number and str(lot_number).strip() else f"LOT-{datetime.now(BANGKOK_TZ).strftime('%y%m%d')}"
 
-                # 2. Upsert into drug_lots
-                cursor.execute("SELECT id, stock_qty, initial_qty FROM drug_lots WHERE drug_id = ? AND lot_number = ?", (drug_id, lot_no))
+                # 2. Upsert into drug_lots (weight cost_per_unit if existing lot still has stock)
+                cursor.execute("SELECT id, stock_qty, initial_qty, cost_per_unit FROM drug_lots WHERE drug_id = ? AND lot_number = ?", (drug_id, lot_no))
                 existing_lot = cursor.fetchone()
                 if existing_lot:
                     lot_id = existing_lot["id"]
+                    ex_qty = float(existing_lot["stock_qty"] or 0.0)
+                    ex_cost = float(existing_lot["cost_per_unit"] or 0.0)
+                    if ex_qty > 0 and ex_cost > 0:
+                        lot_weighted_cost = ((ex_qty * ex_cost) + (qty * unit_cost)) / (ex_qty + qty)
+                    else:
+                        lot_weighted_cost = unit_cost
                     cursor.execute("""
                         UPDATE drug_lots 
                         SET stock_qty = stock_qty + ?, 
@@ -2137,7 +2191,7 @@ def stock_in(drug_id_or_code, quantity, lot_number="", cost_per_unit=None, expir
                             updated_at = ?, 
                             is_active = 1 
                         WHERE id = ?
-                    """, (qty, qty, unit_cost, incoming_exp, now, lot_id))
+                    """, (qty, qty, lot_weighted_cost, incoming_exp, now, lot_id))
                 else:
                     lot_qr = f"{drug['code']}#{lot_no}"
                     cursor.execute("""
@@ -2240,7 +2294,8 @@ def get_stock_in_logs(limit=100, drug_id=None, date_filter=None, start_date=None
             COALESCE(drugs.image_url, '') AS image_url,
             COALESCE(drugs.unit, 'หน่วย') AS unit,
             COALESCE(drugs.category, '-') AS category,
-            COALESCE(drugs.generic_name, '') AS generic_name
+            COALESCE(drugs.generic_name, '') AS generic_name,
+            COALESCE(drugs.stock_qty, 0) AS current_drug_stock
         FROM stock_in_logs
         LEFT JOIN drugs ON stock_in_logs.drug_id = drugs.id
         WHERE 1=1
@@ -2250,6 +2305,10 @@ def get_stock_in_logs(limit=100, drug_id=None, date_filter=None, start_date=None
     if drug_id:
         query += " AND stock_in_logs.drug_id = ?"
         params.append(drug_id)
+
+    start_date = normalize_ymd(start_date)
+    end_date = normalize_ymd(end_date)
+    date_filter = normalize_ymd(date_filter) or date_filter
 
     if start_date and end_date:
         query += " AND stock_in_logs.created_at >= ? AND stock_in_logs.created_at <= ?"
@@ -2456,11 +2515,14 @@ def update_stock_in_log(log_id, quantity=None, lot_number=None, expiry_date=None
                 else:
                     try:
                         new_cost = float(cost_per_unit)
+                        if not math.isfinite(new_cost) or new_cost < 0:
+                            conn.rollback()
+                            return False, "ราคาทุนต้องเป็นตัวเลขที่ไม่ติดลบ"
                     except (ValueError, TypeError):
                         conn.rollback()
                         return False, "ราคาทุนต้องเป็นตัวเลข"
 
-                new_total_cost = new_qty * float(new_cost or 0.0)
+                new_total_cost = round(float(new_qty) * float(new_cost or 0.0), 2)
                 new_lot = old_log["lot_number"] if lot_number is None else (str(lot_number).strip() or old_log["lot_number"])
                 new_exp = old_log["expiry_date"] if expiry_date is None else str(expiry_date).strip()
                 new_sup = old_log["supplier"] if supplier is None else str(supplier).strip()
@@ -2468,11 +2530,7 @@ def update_stock_in_log(log_id, quantity=None, lot_number=None, expiry_date=None
                 new_notes = old_log["notes"] if notes is None else str(notes).strip()
                 new_created_at = old_log["created_at"] if created_at is None else str(created_at).strip()
                 if new_created_at:
-                    new_created_at = new_created_at.replace("T", " ")
-                    if len(new_created_at) == 10:
-                        new_created_at = f"{new_created_at} {now_str[11:]}"
-                    elif len(new_created_at) == 16:
-                        new_created_at = f"{new_created_at}:00"
+                    new_created_at = _normalize_timestamp(new_created_at, now_str)
 
                 diff = round(float(new_qty) - float(old_log["quantity"]), 6)
                 old_lot_id = old_log.get("lot_id")
@@ -2562,6 +2620,10 @@ def update_stock_in_log(log_id, quantity=None, lot_number=None, expiry_date=None
                                             cost_per_unit = ?, updated_at = ?
                                         WHERE id = ?
                                     """, (new_lot_stock, new_init_stock, new_exp, float(new_cost or 0.0), now_str, old_lot_id))
+                            elif abs(diff) > 1e-9:
+                                _adjust_drug_lots_delta_in_tx(cursor, drug_id, diff, now_str)
+                        elif abs(diff) > 1e-9:
+                            _adjust_drug_lots_delta_in_tx(cursor, drug_id, diff, now_str)
 
                         if abs(diff) > 1e-9:
                             cursor.execute("""
@@ -2660,13 +2722,18 @@ def void_stock_in_log(log_id, reason="ยกเลิกรายการรั
                             conn.rollback()
                             return False, f"ไม่สามารถยกเลิกรายการรับเข้าได้: ยา '{d_row[1]}' ในคลังคงเหลือเพียง {cur_stock} หน่วย (น้อยกว่ายอดรับเข้า {qty} หน่วย เนื่องจากอาจถูกตัดจ่ายไปแล้ว ระบบบล็อกไว้เพื่อป้องกันสต็อกติดลบ)"
                         
+                        lot_updated = False
                         if old_log.get("lot_id"):
-                            cursor.execute("SELECT lot_number, stock_qty FROM drug_lots WHERE id = ?", (old_log["lot_id"],))
+                            cursor.execute("SELECT lot_number, stock_qty FROM drug_lots WHERE id = ? AND is_active = 1", (old_log["lot_id"],))
                             l_row = cursor.fetchone()
-                            if l_row and float(l_row["stock_qty"] or 0) + 1e-9 < float(qty):
-                                conn.rollback()
-                                return False, f"ไม่สามารถยกเลิกรายการรับเข้าได้: ล็อต '{l_row['lot_number']}' คงเหลือเพียง {_clean_num(l_row['stock_qty'])} หน่วย (น้อยกว่ายอดรับเข้า {qty} หน่วย)"
-                            cursor.execute("UPDATE drug_lots SET stock_qty = stock_qty - ?, initial_qty = MAX(0, initial_qty - ?), updated_at = ? WHERE id = ?", (qty, qty, now_str, old_log["lot_id"]))
+                            if l_row:
+                                if float(l_row["stock_qty"] or 0) + 1e-9 < float(qty):
+                                    conn.rollback()
+                                    return False, f"ไม่สามารถยกเลิกรายการรับเข้าได้: ล็อต '{l_row['lot_number']}' คงเหลือเพียง {_clean_num(l_row['stock_qty'])} หน่วย (น้อยกว่ายอดรับเข้า {qty} หน่วย)"
+                                cursor.execute("UPDATE drug_lots SET stock_qty = stock_qty - ?, initial_qty = MAX(0, initial_qty - ?), updated_at = ? WHERE id = ?", (qty, qty, now_str, old_log["lot_id"]))
+                                lot_updated = True
+                        if not lot_updated:
+                            _adjust_drug_lots_delta_in_tx(cursor, drug_id, -float(qty), now_str)
 
                         cursor.execute("""
                             UPDATE drugs 
@@ -2973,6 +3040,24 @@ def normalize_ymd(date_str):
         return None
 
 
+def _normalize_timestamp(ts_str, fallback_now=None):
+    """Normalize a date or datetime string (including BE years) into 'YYYY-MM-DD HH:MM:SS'."""
+    now = fallback_now or get_now_str()
+    s = str(ts_str or "").strip().replace("T", " ")
+    if not s:
+        return now
+    date_part = s[:10]
+    norm_d = normalize_ymd(date_part) or now[:10]
+    time_part = s[11:].strip() if len(s) > 10 else ""
+    if not time_part:
+        time_part = now[11:]
+    elif len(time_part) == 5:
+        time_part = f"{time_part}:00"
+    elif len(time_part) > 8:
+        time_part = time_part[:8]
+    return f"{norm_d} {time_part}"
+
+
 def get_stock_card_data(drug_id: int, start_date: str = None, end_date: str = None, unit_mode: str = "auto"):
     """
     Retrieve unified chronological Stock Card ledger data for a specific drug.
@@ -3045,6 +3130,12 @@ def get_stock_card_data(drug_id: int, start_date: str = None, end_date: str = No
     # 3. Build unified transaction items
     items = []
     for r in stock_in_rows:
+        r_cpu = r.get("cost_per_unit")
+        if r_cpu is None:
+            r_cpu = drug.get("cost") or 0.0
+        r_tot = r.get("total_cost")
+        if r_tot is None:
+            r_tot = float(r_cpu or 0.0) * r["quantity"]
         items.append({
             "id": f"in-{r['id']}",
             "raw_id": r["id"],
@@ -3054,8 +3145,8 @@ def get_stock_card_data(drug_id: int, start_date: str = None, end_date: str = No
             "qty_out": None,
             "supplier": r.get("supplier") or "องค์การเภสัชกรรม (GPO)",
             "recipient": "",
-            "price": r.get("cost_per_unit") or drug.get("cost") or 0.0,
-            "total_price": r.get("total_cost") or ((r.get("cost_per_unit") or 0.0) * r["quantity"]),
+            "price": r_cpu,
+            "total_price": r_tot,
             "lot_number": r.get("lot_number") or drug.get("lot_number") or "",
             "expiry_date": r.get("expiry_date") or drug.get("expiry_date") or "",
             "sign": ""
@@ -3124,15 +3215,19 @@ def get_stock_card_data(drug_id: int, start_date: str = None, end_date: str = No
         q_out = float(item["qty_out"] or 0)
         running_balance = _clean_num(running_balance + q_in - q_out)
         item["balance"] = running_balance
-        item_p = item.get("price") if (item.get("price") is not None and item.get("price") > 0) else unit_cost
+        raw_item_p = item.get("price")
+        if item["type"] == "RECEIVE":
+            item_p = float(raw_item_p) if raw_item_p is not None else unit_cost
+        else:
+            item_p = raw_item_p if (raw_item_p is not None and raw_item_p > 0) else unit_cost
         item["price"] = item_p
         item["price_formatted"] = format_balance_val(item_p)
 
         if running_balance <= 0:
             running_value = 0.0
         elif item["type"] == "RECEIVE":
-            row_tot = float(item.get("total_price") or 0)
-            running_value += row_tot if row_tot > 0 else (q_in * float(item_p or 0))
+            raw_tp = item.get("total_price")
+            running_value += float(raw_tp) if raw_tp is not None else (q_in * float(item_p or 0))
         elif item["type"] == "ADJUST":
             if q_in > 0:
                 running_value += q_in * float(item_p or 0)
@@ -3191,8 +3286,8 @@ def get_stock_card_data(drug_id: int, start_date: str = None, end_date: str = No
             item["qty_out"] = _to_pack(item["qty_out"])
             item["balance"] = _to_pack(item["balance"])
 
-            # Determine per-pack price robustly even if unit_cost==0 or pack_size==2
-            raw_p = float(item.get("price") or unit_cost or 0.0)
+            # All prices in DB are per base unit; only convert if an old RECEIVE row stored pack-level price directly
+            raw_p = float(item.get("price") if item.get("price") is not None else 0.0)
             raw_tot = float(item.get("total_price") or 0.0)
             if item["type"] == "RECEIVE" and base_qty > 0 and raw_p > 0 and raw_tot > 0:
                 if abs(raw_tot - raw_p * base_qty) <= max(0.05, raw_tot * 0.01):
@@ -3200,9 +3295,9 @@ def get_stock_card_data(drug_id: int, start_date: str = None, end_date: str = No
                 elif abs(raw_tot - raw_p * (base_qty / pack_size)) <= max(0.05, raw_tot * 0.01):
                     pack_price = _clean_num(round(raw_p, 2))
                 else:
-                    pack_price = _clean_num(round(raw_p * pack_size, 2)) if (unit_cost <= 0 or raw_p < unit_cost * pack_size * 0.5) else _clean_num(round(raw_p, 2))
+                    pack_price = _clean_num(round(raw_p * pack_size, 2))
             elif raw_p > 0:
-                pack_price = _clean_num(round(raw_p * pack_size, 2)) if (unit_cost <= 0 or raw_p < unit_cost * pack_size * 0.5) else _clean_num(round(raw_p, 2))
+                pack_price = _clean_num(round(raw_p * pack_size, 2))
             else:
                 pack_price = 0
 
@@ -3212,6 +3307,7 @@ def get_stock_card_data(drug_id: int, start_date: str = None, end_date: str = No
                 item["balance_value"] = _clean_num(item.get("balance_value", 0))
                 item["balance_value_formatted"] = format_balance_val(item["balance_value"])
 
+        opening_balance_base = opening_balance or 0
         opening_balance = _to_pack(opening_balance)
         running_balance = _to_pack(running_balance)
         total_in_period = _to_pack(total_in_period)
@@ -3220,7 +3316,7 @@ def get_stock_card_data(drug_id: int, start_date: str = None, end_date: str = No
         pack_unit_cost = _clean_num(round(unit_cost * pack_size, 2)) if unit_cost > 0 else 0
         opening_price = pack_unit_cost
         opening_price_formatted = format_balance_val(opening_price)
-        opening_value = _clean_num(round((opening_balance or 0) * pack_unit_cost, 2))
+        opening_value = _clean_num(round(opening_balance_base * unit_cost, 2))
         opening_value_formatted = format_balance_val(opening_value)
         pack_note = f"หน่วยนับในบัญชี: {pack_unit} (1 {pack_unit} = {_clean_num(pack_size)} {base_unit})"
     elif pack_size and pack_size > 1:
@@ -3334,13 +3430,13 @@ def get_daily_requisition_data(date_str: str = None):
                 "qty_dispensed": "",
                 "remaining_stock": "",
                 "notes": "",
-                "_last": ("", 0),
+                "_last": ("", -1, 0),
             }
         return items_map[key]
 
-    def _touch(it, row):
+    def _touch(it, row, type_rank=0):
         # remember the balance recorded by the latest movement of the day
-        marker = (row["created_at"], row["id"])
+        marker = (row["created_at"], type_rank, row["id"])
         if row.get("balance_after") is not None and marker >= it["_last"]:
             it["remaining_stock"] = _clean_num(row["balance_after"])
             it["_last"] = marker
@@ -3348,12 +3444,12 @@ def get_daily_requisition_data(date_str: str = None):
     for sin in raw_stock_ins:
         it = _bucket(sin)
         it["qty_requested"] = _clean_num((it["qty_requested"] or 0) + (sin.get("quantity") or 0))
-        _touch(it, sin)
+        _touch(it, sin, 0)
 
     for log in raw_disp:
         it = _bucket(log)
         it["qty_dispensed"] = _clean_num((it["qty_dispensed"] or 0) + (log.get("quantity") or 0))
-        _touch(it, log)
+        _touch(it, log, 1)
 
     # Recompute exact chronological end-of-day remaining stock (handles backdated/edited entries cleanly)
     not_voided = "(is_voided IS NULL OR is_voided = 0)"
@@ -3662,12 +3758,13 @@ def set_opening_balance(drug_id: int, new_opening_qty: float, fiscal_year: str =
         target_opening = float(new_opening_qty)
     except (TypeError, ValueError):
         return False, "จำนวนยอดยกมาต้องเป็นตัวเลข"
-    if target_opening < 0:
+    if not math.isfinite(target_opening) or target_opening < 0:
         return False, "ยอดยกมาต้องไม่ติดลบ"
     target_opening = _clean_num(target_opening)
 
     now_dt = datetime.now(BANGKOK_TZ)
-    start_date = normalize_ymd(start_date) or f"{now_dt.year}-{now_dt.month:02d}-01"
+    fy_start_year = now_dt.year if now_dt.month >= 10 else now_dt.year - 1
+    start_date = normalize_ymd(start_date) or f"{fy_start_year}-10-01"
     end_date = normalize_ymd(end_date) or now_dt.strftime("%Y-%m-%d")
     if start_date > end_date:
         start_date, end_date = end_date, start_date
@@ -3717,11 +3814,12 @@ def set_opening_balance(drug_id: int, new_opening_qty: float, fiscal_year: str =
 
                 cur_stock = float(drug.get("stock_qty") or 0.0)
                 raw_old_opening = cur_stock - (in_p - out_p + adj_p) - (in_a - out_a + adj_a)
-                delta = round(target_opening - raw_old_opening, 6)
+                effective_old_opening = max(0.0, raw_old_opening)
+                delta = round(target_opening - effective_old_opening, 6)
 
                 if cur_stock + delta < -1e-9:
                     conn.rollback()
-                    min_allowed = _clean_num(max(0.0, raw_old_opening - cur_stock))
+                    min_allowed = _clean_num(max(0.0, effective_old_opening - cur_stock))
                     return False, f"ไม่สามารถลดยอดยกมาเหลือ {_clean_num(target_opening)} ได้ เพราะมียอดจ่ายออกไปแล้ว (ตั้งต่ำสุดได้ {min_allowed})"
 
                 if fy:

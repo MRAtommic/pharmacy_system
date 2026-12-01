@@ -6,6 +6,8 @@ Handles text commands ('พารา 2'), photo OCR, and sends rich Medical Flex
 import os
 import re
 import hmac
+import time
+import threading
 import requests
 import json
 import logging
@@ -24,6 +26,8 @@ class PharmacyLineBot:
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.access_token}"
         }
+        self._pin_failures = {}
+        self._pin_lock = threading.Lock()
 
     def reply_message(self, reply_token, messages):
         """Send reply message to LINE user."""
@@ -115,17 +119,21 @@ class PharmacyLineBot:
         source_type = source.get("type", "user")
         user_id = source.get("userId", "unknown")
         target_id = source.get("groupId") or source.get("roomId") or user_id
+        auth_id = user_id if (user_id and user_id != "unknown") else target_id
 
-        # Fetch display name
-        display_name = ""
+        # Fetch display name for sender; keep group/room subscriber name stable instead of overwriting per speaker
+        sender_name = ""
         if user_id and user_id != "unknown":
-            display_name = self.get_user_profile(user_id) or "LINE User"
+            sender_name = self.get_user_profile(user_id) or "LINE User"
         else:
-            display_name = "LINE Group/Room"
+            sender_name = "LINE Group/Room"
+        sub_name = sender_name if source_type == "user" else f"LINE {source_type.title()}"
 
-        # Auto-subscribe chatter for expiration alerts
+        # Auto-subscribe chat target for expiration alerts
         if target_id and target_id != "unknown":
-            database.add_or_update_line_subscriber(target_id, target_type=source_type, display_name=display_name)
+            database.add_or_update_line_subscriber(target_id, target_type=source_type, display_name=sub_name)
+        if source_type != "user" and user_id and user_id != "unknown":
+            database.add_or_update_line_subscriber(user_id, target_type="user", display_name=sender_name)
 
         event_type = event.get("type")
 
@@ -134,7 +142,7 @@ class PharmacyLineBot:
             if reply_token:
                 self.reply_message(reply_token, {
                     "type": "text",
-                    "text": f"🏥 สวัสดีค่ะคุณ {display_name} ยินดีต้อนรับสู่ระบบคลังยา PharmaCore!\n\n🔔 บัญชีของคุณได้รับการลงทะเบียนรับการแจ้งเตือนยาใกล้หมดอายุ (ภายใน 60 วัน) อัตโนมัติแล้วค่ะ\n\n💡 พิมพ์ 'เมนู' เพื่อดูคำสั่งทั้งหมด หรือพิมพ์ 'ยาใกล้หมดอายุ' เพื่อตรวจสอบรายการยาได้ทันทีค่ะ"
+                    "text": f"🏥 สวัสดีค่ะคุณ {sender_name} ยินดีต้อนรับสู่ระบบคลังยา PharmaCore!\n\n🔔 บัญชีของคุณได้รับการลงทะเบียนรับการแจ้งเตือนยาใกล้หมดอายุ (ภายใน 60 วัน) อัตโนมัติแล้วค่ะ\n\n💡 พิมพ์ 'เมนู' เพื่อดูคำสั่งทั้งหมด หรือพิมพ์ 'ยาใกล้หมดอายุ' เพื่อตรวจสอบรายการยาได้ทันทีค่ะ"
                 })
             return
 
@@ -151,15 +159,30 @@ class PharmacyLineBot:
 
         if msg_type == "text":
             text = message.get("text", "").strip()
-            self._handle_text_message(reply_token, text, display_name, target_id)
+            self._handle_text_message(reply_token, text, sender_name, target_id, auth_id=auth_id)
 
         elif msg_type == "image":
             msg_id = message.get("id")
-            self._handle_image_message(reply_token, msg_id, display_name, target_id=target_id)
+            self._handle_image_message(reply_token, msg_id, sender_name, target_id=target_id, auth_id=auth_id)
 
-    def _handle_text_message(self, reply_token, text, user_name, target_id=None):
+    def _pin_rate_limited(self, actor_id):
+        now = time.time()
+        with self._pin_lock:
+            hist = [t for t in self._pin_failures.get(actor_id, []) if now - t < 300]
+            if hist:
+                self._pin_failures[actor_id] = hist
+            else:
+                self._pin_failures.pop(actor_id, None)
+            return len(hist) >= 5
+
+    def _record_pin_failure(self, actor_id):
+        with self._pin_lock:
+            self._pin_failures.setdefault(actor_id, []).append(time.time())
+
+    def _handle_text_message(self, reply_token, text, user_name, target_id=None, auth_id=None):
         """Parse text for deduction, stock query, expiry check, or menu."""
         lower_text = text.lower()
+        effective_auth_id = auth_id or target_id
 
         # 1. Menu / Help
         if lower_text in ["เมนู", "help", "คำสั่ง", "?"]:
@@ -184,9 +207,12 @@ class PharmacyLineBot:
                 self.reply_message(reply_token, {"type": "text", "text": msg.strip()})
             return
 
-        # 3. Check Expiring Drugs (60 days)
-        if any(k in lower_text for k in ["ยาใกล้หมดอายุ", "เช็ควันหมดอายุ", "วันหมดอายุ", "ใกล้หมดอายุ", "หมดอายุ", "exp", "expiry"]):
-            days = Config.EXPIRY_ALERT_DAYS or 60
+        # 3. Check Expiring Drugs (word boundary for exp/expiry so Expectorant works)
+        if any(k in lower_text for k in ["ยาใกล้หมดอายุ", "เช็ควันหมดอายุ", "วันหมดอายุ", "ใกล้หมดอายุ", "หมดอายุ"]) or re.search(r"\b(?:exp|expiry)\b", lower_text):
+            try:
+                days = int(database.get_app_setting("expiry_alert_days") or Config.EXPIRY_ALERT_DAYS or 60)
+            except (TypeError, ValueError):
+                days = int(Config.EXPIRY_ALERT_DAYS or 60)
             expiring = database.get_expiring_drugs(days=days)
             if not expiring:
                 self.reply_message(reply_token, {
@@ -219,6 +245,12 @@ class PharmacyLineBot:
         pin_match = re.match(r"^(?:รหัส|pin|staff|ลงทะเบียนเจ้าหน้าที่)\s*([0-9]{4,8})$", lower_text)
         if pin_match:
             entered_pin = pin_match.group(1).strip()
+            if self._pin_rate_limited(effective_auth_id):
+                self.reply_message(reply_token, {
+                    "type": "text",
+                    "text": "⏳ ป้อนรหัส PIN ผิดหลายครั้ง กรุณารอสัก 5 นาทีแล้วลองใหม่อีกครั้งค่ะ"
+                })
+                return
             # No built-in default PIN: set it in the settings table (pharmacy_staff_pin) or env LINE_STAFF_PIN
             configured_pin = (database.get_app_setting("pharmacy_staff_pin") or os.environ.get("LINE_STAFF_PIN") or "").strip()
             if not configured_pin:
@@ -228,14 +260,15 @@ class PharmacyLineBot:
                 })
                 return
             if hmac.compare_digest(entered_pin.encode("utf-8"), configured_pin.encode("utf-8")):
-                if target_id and target_id != "unknown":
-                    database.add_or_update_line_subscriber(target_id, display_name=user_name)
-                    database.set_line_subscriber_staff(target_id, 1)
+                if effective_auth_id and effective_auth_id != "unknown":
+                    database.add_or_update_line_subscriber(effective_auth_id, display_name=user_name)
+                    database.set_line_subscriber_staff(effective_auth_id, 1)
                 self.reply_message(reply_token, {
                     "type": "text",
                     "text": f"✅ ยืนยันสิทธิ์เจ้าหน้าที่เภสัชกรรมสำเร็จ! คุณ {user_name} ได้รับสิทธิ์ตัดสต็อกยาผ่าน LINE เรียบร้อยแล้วค่ะ 🏥✨"
                 })
             else:
+                self._record_pin_failure(effective_auth_id)
                 self.reply_message(reply_token, {
                     "type": "text",
                     "text": "❌ รหัส PIN ไม่ถูกต้องค่ะ กรุณาตรวจสอบรหัสเจ้าหน้าที่แล้วลองใหม่อีกครั้งนะคะ"
@@ -245,13 +278,12 @@ class PharmacyLineBot:
         # Normalize Thai digits to Arabic digits (e.g. 'พารา ๒' -> 'พารา 2')
         normalized_text = text.translate(str.maketrans('๐๑๒๓๔๕๖๗๘๙', '0123456789')).strip()
 
-        # 3. Deduction Pattern: [เบิก/ตัด] [ชื่อยา/รหัสยา] [จำนวน] [หน่วย]
-        dispense_pattern = r'^(?:เบิก|ตัด|จ่าย|ใช้)?\s*(.+?)(?:\s+[xX*]\s*|\s*[*]\s*|\s+)(\d+(?:\.\d+)?)\s*(?:เม็ด|แคปซูล|ขวด|แผง|กล่อง|ซอง|หลอด|หน่วย)?$'
+        # 3. Deduction Pattern: [ขอเบิก/เบิก/ตัด/จ่าย/ใช้/เอา] [ชื่อยา/รหัสยา] [จำนวน] [หน่วย]
+        dispense_pattern = r'^(?:ขอเบิก|เบิก|ตัด|จ่าย|ใช้|เอา)?\s*(.+?)(?:\s+[xX*]\s*|\s*[*]\s*|\s+)(\d+(?:\.\d+)?)\s*(เม็ด|แคปซูล|ขวด|แผง|กล่อง|ซอง|หลอด|ถุง|หน่วย)?$'
         match = re.match(dispense_pattern, normalized_text)
         if match:
             # Authorization Guard: Verify user has staff privileges before deducting stock.
-            # (Fail closed: an event with no/unknown sender is NOT allowed to dispense.)
-            if not database.is_line_subscriber_staff(target_id):
+            if not database.is_line_subscriber_staff(effective_auth_id):
                 self.reply_message(reply_token, {
                     "type": "text",
                     "text": "🔒 ฟังก์ชันตัดสต็อกยาผ่าน LINE จำกัดสิทธิ์เฉพาะเจ้าหน้าที่เภสัชกรรม/พยาบาลเท่านั้นค่ะ\n\nหากท่านเป็นเจ้าหน้าที่ กรุณาพิมพ์:\n👉 'รหัส [PIN]'\nเพื่อยืนยันตัวตนก่อนทำรายการค่ะ 🏥"
@@ -259,6 +291,7 @@ class PharmacyLineBot:
                 return
 
             drug_query = match.group(1).strip()
+            typed_unit = (match.group(3) or "").strip()
             try:
                 q_num = float(match.group(2))
                 qty = int(q_num) if q_num.is_integer() else q_num
@@ -273,54 +306,68 @@ class PharmacyLineBot:
                 })
                 return
 
-            # Safety check: Detect if the number was actually the drug's strength (e.g. 'Amox 500', 'PARA 500', 'CPM 4')
-            has_explicit_verb = any(v in normalized_text for v in ["เบิก", "ตัด", "จ่าย", "ใช้", "ขอเบิก", "เอา"])
-            has_explicit_unit = any(u in normalized_text for u in ["เม็ด", "แคปซูล", "ขวด", "แผง", "กล่อง", "ซอง", "หลอด"])
+            # Safety check: Detect if the number was actually the drug's strength (e.g. 'Amox 500', 'PARA 500')
+            has_explicit_verb = any(normalized_text.startswith(v) for v in ["ขอเบิก", "เบิก", "ตัด", "จ่าย", "ใช้", "เอา"])
+            has_explicit_unit = bool(typed_unit)
             has_multiply = any(m in normalized_text for m in [" x ", " * ", "X", " x", "*"])
-            
+
             strength_str = str(drug.get("strength") or "")
             name_str = str(drug.get("name") or "")
-            is_likely_dosage = (str(qty) in strength_str or str(qty) in name_str) and not (has_explicit_verb or has_explicit_unit or has_multiply)
+            qty_regex = rf'(?<![0-9.]){re.escape(str(qty))}(?![0-9.])'
+            is_likely_dosage = bool(re.search(qty_regex, f"{strength_str} {name_str}")) and not (has_explicit_verb or has_explicit_unit or has_multiply)
             is_suspiciously_large = qty > 50 and not (has_explicit_verb or has_explicit_unit or has_multiply)
 
             if is_likely_dosage or is_suspiciously_large:
-                # Show drug card instead of blindly deducting hundreds of tablets!
                 flex = self._create_drug_card_flex(drug)
                 self.reply_message(reply_token, [
                     flex,
                     {
                         "type": "text",
-                        "text": f"💡 พบข้อมูล '{drug['name']}' ในคลังยา (คงเหลือ {drug['stock_qty']} {drug['unit']})\n\nต้องการตัดสต็อกยา กรุณาระบุจำนวน เช่น:\n👉 'เบิก {drug_query} 1'\n👉 'ตัด {drug_query} {qty} {drug['unit']}'"
+                        "text": f"💡 พบข้อมูล '{drug['name']}' ในคลังยา (คงเหลือ {drug['stock_qty']} {drug['unit']})\n\nต้องการตัดสต็อกยา กรุณาระบุจำนวน เช่น:\n👉 'เบิก {drug_query} 1 {drug['unit']}'\n👉 'ตัด {drug_query} {qty} {drug['unit']}'"
                     }
                 ])
                 return
 
+            # Handle pack_size conversion when pack unit typed OR drug defaults to pack mode without explicit base unit
+            deduct_qty = qty
+            note_extra = f"ตัดผ่านข้อความ LINE: '{text}'"
+            ps = float(drug.get("pack_size") or 0)
+            p_unit = (drug.get("pack_unit") or "กล่อง").strip() or "กล่อง"
+            def_mode = str(drug.get("default_dispense_mode") or "").strip().lower()
+            if ps > 1 and (typed_unit in (p_unit, "กล่อง") or (not typed_unit and def_mode == "pack")):
+                b_q = round(float(qty) * ps, 6)
+                deduct_qty = int(b_q) if float(b_q).is_integer() else b_q
+                note_extra += f" [จ่าย {qty} {p_unit}]"
+
             # Deduct stock safely
             success, result = database.deduct_stock(
                 drug["id"],
-                qty,
+                deduct_qty,
                 channel="LINE_TEXT",
                 dispensed_by=user_name,
-                notes=f"ตัดผ่านข้อความ LINE: '{text}'"
+                notes=note_extra
             )
 
             if success:
-                # Sync to Google Sheets
-                google_sync.append_dispensing_log(result)
-                google_sync.sync_all_drugs_to_sheet(database.get_all_drugs())
-
                 flex = self._create_deduct_success_flex(result)
                 self.reply_message(reply_token, flex)
 
-                # Broadcast stock movement alert to all other subscribers
-                import threading
-                threading.Thread(target=self.send_dispense_notification, args=(result,), kwargs={"exclude_target": target_id}, daemon=True).start()
+                def _bg_sync_and_notify():
+                    try:
+                        google_sync.append_dispensing_log(result)
+                        google_sync.sync_all_drugs_to_sheet(database.get_all_drugs())
+                    except Exception as e:
+                        logger.warning(f"LINE background sheet sync error: {e}")
+                    self.send_dispense_notification(result, exclude_target=target_id)
+
+                threading.Thread(target=_bg_sync_and_notify, daemon=True).start()
             else:
                 self.reply_message(reply_token, {"type": "text", "text": f"⚠️ ไม่สามารถตัดสต็อกได้: {result}"})
             return
 
-        # Query single drug (e.g., 'ค้นหา พารา')
-        drug = database.find_drug_by_name_or_alias(text)
+        # Query single drug (strip optional 'ค้นหา ' / 'หา ' prefix)
+        search_q = re.sub(r'^(?:ค้นหา|หา)\s+', '', normalized_text).strip() or text
+        drug = database.find_drug_by_name_or_alias(search_q)
         if drug:
             flex = self._create_drug_card_flex(drug)
             self.reply_message(reply_token, flex)
@@ -332,10 +379,11 @@ class PharmacyLineBot:
             "text": f"🏥 ระบบคลังยาได้รับข้อความ: '{text}'\n\nต้องการตัดสต็อกยา กรุณาพิมพ์ [ชื่อยา] ตามด้วย [จำนวน]\nเช่น:\n👉 พารา 2\n👉 Amoxicillin 1\n\nหรือส่งรูปภาพฉลากยา/QR Code เข้ามาได้เลยค่ะ"
         })
 
-    def _handle_image_message(self, reply_token, msg_id, user_name, target_id=None):
+    def _handle_image_message(self, reply_token, msg_id, user_name, target_id=None, auth_id=None):
         """Process uploaded image (prescription / QR / drug bag)."""
+        effective_auth_id = auth_id or target_id
         # Image messages deduct stock too, so they need the same staff authorization as text commands
-        if not database.is_line_subscriber_staff(target_id):
+        if not database.is_line_subscriber_staff(effective_auth_id):
             self.reply_message(reply_token, {
                 "type": "text",
                 "text": "🔒 การตัดสต็อกจากรูปภาพจำกัดสิทธิ์เฉพาะเจ้าหน้าที่ค่ะ กรุณายืนยันตัวตนด้วย 'รหัส [PIN]' ก่อนนะคะ"
@@ -380,16 +428,18 @@ class PharmacyLineBot:
         )
 
         if success:
-            # Sync to Google Sheets
-            google_sync.append_dispensing_log(result)
-            google_sync.sync_all_drugs_to_sheet(database.get_all_drugs())
-
             flex = self._create_deduct_success_flex(result, method=method, drive_link=drive_file_link)
             self.reply_message(reply_token, flex)
 
-            # Broadcast stock movement alert to all other subscribers
-            import threading
-            threading.Thread(target=self.send_dispense_notification, args=(result,), kwargs={"exclude_target": target_id}, daemon=True).start()
+            def _bg_img_sync():
+                try:
+                    google_sync.append_dispensing_log(result)
+                    google_sync.sync_all_drugs_to_sheet(database.get_all_drugs())
+                except Exception as e:
+                    logger.warning(f"LINE image background sheet sync error: {e}")
+                self.send_dispense_notification(result, exclude_target=target_id)
+
+            threading.Thread(target=_bg_img_sync, daemon=True).start()
         else:
             self.reply_message(reply_token, {"type": "text", "text": f"⚠️ ไม่สามารถตัดสต็อกได้: {result}"})
 
@@ -400,11 +450,14 @@ class PharmacyLineBot:
     def _format_channel_label(self, channel_code):
         mapping = {
             "WEB_MANUAL": "💻 บันทึกผ่านหน้าเว็บ",
+            "WEB_RX_CART": "🛒 ใบสั่งยา (Rx Cart)",
             "QR_SCAN": "📷 สแกน QR Code",
             "BARCODE_SCAN": "📟 สแกนบาร์โค้ด",
             "SCANNER": "📷 สแกนเนอร์",
             "LINE_TEXT": "💬 ข้อความ LINE Bot",
             "LINE_OCR": "📷 สแกนภาพ/OCR (LINE)",
+            "LINE_OCR_TEXT": "📷 สแกนฉลาก/OCR (LINE)",
+            "LINE_BARCODE_OR_QR": "📷 สแกน QR/บาร์โค้ด (LINE)",
         }
         return mapping.get(str(channel_code).upper(), str(channel_code) if channel_code else "ระบบคลัง")
 
@@ -704,8 +757,11 @@ class PharmacyLineBot:
         if not image_url or not str(image_url).strip():
             return None
         clean = str(image_url).strip()
-        full_url = clean if (clean.startswith("http://") or clean.startswith("https://")) else f"{Config.BASE_URL}{clean}"
-        full_url = full_url.replace("http://", "https://")
+        if clean.startswith("http://") or clean.startswith("https://"):
+            full_url = clean
+        else:
+            rel = clean if clean.startswith("/") else f"/{clean}"
+            full_url = f"{Config.BASE_URL.rstrip('/')}{rel}"
         return {
             "type": "box",
             "layout": "vertical",
@@ -1256,7 +1312,7 @@ class PharmacyLineBot:
     def _create_apk_download_flex(self):
         """Card for installing PharmaCore Mobile App (APK / PWA)."""
         app_url = f"{Config.BASE_URL}?install=apk"
-        icon_url = f"{Config.BASE_URL}/static/icons/icon-192.png".replace("http://", "https://")
+        icon_url = f"{Config.BASE_URL.rstrip('/')}/static/icons/icon-192.png"
         return {
             "type": "flex",
             "altText": "📱 ติดตั้งแอป PharmaCore บนมือถือ (APK / PWA)",
@@ -1436,7 +1492,7 @@ class PharmacyLineBot:
                     "type": "box",
                     "layout": "vertical",
                     "contents": [
-                        {"type": "button", "action": {"type": "message", "label": f"ตัดสต็อก 1 {d['unit']}", "text": f"{d['name']} 1"}, "style": "primary", "color": "#0F766E"}
+                        {"type": "button", "action": {"type": "message", "label": f"ตัดสต็อก 1 {d['unit']}", "text": f"เบิก {d['name']} 1 {d['unit']}"}, "style": "primary", "color": "#0F766E"}
                     ]
                 }
             }
@@ -1736,7 +1792,8 @@ class PharmacyLineBot:
                 logger.error(f"Failed to broadcast expiry alert: {msg}")
                 return {"ok": False, "error": f"Broadcast failed: {msg}"}
 
-        database.set_app_setting("last_expiry_alert_sent", today_str)
+        if sent_count > 0:
+            database.set_app_setting("last_expiry_alert_sent", today_str)
 
         return {
             "ok": True,

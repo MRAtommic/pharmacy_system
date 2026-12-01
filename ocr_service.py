@@ -20,7 +20,7 @@ def detect_code_from_image(image_bytes):
     Attempt to read QR Code or 1D Barcode (EAN-13, Code-128, etc.) from image bytes using OpenCV.
     Returns: decoded_string or None
     """
-    if not image_bytes:
+    if not image_bytes or cv2 is None or np is None:
         return None
     try:
         nparr = np.frombuffer(image_bytes, np.uint8)
