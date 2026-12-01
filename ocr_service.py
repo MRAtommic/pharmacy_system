@@ -152,15 +152,29 @@ def parse_drug_from_image(image_bytes):
     matched_drug = None
     detected_qty = 1
 
-    # Check for quantity patterns (e.g. "จำนวน 2", "2 แผง", "2 เม็ด", "x 2", "Qty: 2")
+    # Strip packaging/label noise before extracting dispense quantities (e.g. "บรรจุ 100 เม็ด", "1x100", "500's")
+    cleaned_for_qty = re.sub(
+        r"(?:บรรจุ|ขนาด(?:บรรจุ)?|กล่องละ|แผงละ|ขวดละ|pack(?:\s*of)?)\s*[:=]?\s*\d+(?:\s*[*x×]\s*\d+)?\s*(?:เม็ด|แคปซูล|แผง|ขวด|ซอง|tabs?|caps?|tablets?|capsules?)?",
+        " ",
+        raw_text,
+        flags=re.IGNORECASE,
+    )
+    cleaned_for_qty = re.sub(
+        r"\b\d+\s*(?:[*x×]\s*\d+|'s\b|tabs?\b|caps?\b|tablets?\b|capsules?\b|mg\b|mcg\b|ml\b|g\b)",
+        " ",
+        cleaned_for_qty,
+        flags=re.IGNORECASE,
+    )
+
+    # Check for explicit quantity patterns first, then unit patterns
     qty_patterns = [
-        r'(?:จำนวน|qty|quantity)\s*[:=]?\s*(\d+)',
-        r'(\d+)\s*(?:เม็ด|แคปซูล|แผง|ขวด|กล่อง|ซอง)',
-        r'x\s*(\d+)',
-        r'#\s*(\d+)'
+        r'(?:เบิก|จ่าย|จำนวน|qty|quantity)\s*[:=]?\s*(\d+)',
+        r'(?<!\d)(\d{1,3})\s*(?:เม็ด|แคปซูล|แผง|ขวด|กล่อง|ซอง)',
+        r'(?<![\dA-Za-z])x\s*(\d{1,3})(?!\d)',
+        r'#\s*(\d{1,3})(?!\d)'
     ]
     for pattern in qty_patterns:
-        match = re.search(pattern, raw_text, re.IGNORECASE)
+        match = re.search(pattern, cleaned_for_qty, re.IGNORECASE)
         if match:
             detected_qty = max(1, int(match.group(1)))
             break

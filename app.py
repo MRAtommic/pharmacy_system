@@ -69,6 +69,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 from functools import wraps
 import hmac
+import ipaddress
 import threading
 import time
 
@@ -84,9 +85,24 @@ _FAIL_WINDOW_SEC = 300
 _FAIL_LIMIT_PER_IP = 5
 _FAIL_LIMIT_GLOBAL = 40
 
+def _is_trusted_proxy(addr: str) -> bool:
+    if not addr:
+        return False
+    try:
+        ip = ipaddress.ip_address(addr.strip())
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    except ValueError:
+        return False
+
 def _client_ip() -> str:
-    fwd = (request.headers.get('X-Forwarded-For') or '').split(',')[0].strip()
-    return fwd or request.remote_addr or 'unknown'
+    remote = (request.remote_addr or '').strip()
+    if _is_trusted_proxy(remote):
+        cf_ip = (request.headers.get('CF-Connecting-IP') or '').strip()
+        fwd = (request.headers.get('X-Forwarded-For') or '').split(',')[0].strip()
+        cand = cf_ip or fwd
+        if cand:
+            return f"{remote}:{cand}"
+    return remote or 'unknown'
 
 def _passcode_rate_limited() -> bool:
     now = time.time()
@@ -139,16 +155,22 @@ def _clean_channel(value, default: str) -> str:
     v = str(value or "").strip().upper()
     return v if re.fullmatch(r"[A-Z0-9_]{1,30}", v) else default
 
+def _strip_code_query_url() -> str:
+    parsed = urllib.parse.urlsplit(request.full_path if request.query_string else request.path)
+    pairs = [(k, v) for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+             if k.lower() not in ('code', 'passcode')]
+    clean_q = urllib.parse.urlencode(pairs)
+    return parsed.path + (f"?{clean_q}" if clean_q else "")
+
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
         code = (request.args.get('code') or request.args.get('passcode') or '').strip()
         if code and not session.get('user_email') and _passcode_ok(code):
-            if not session.get('user_email'):
-                session['user_email'] = 'admin@pharmacore.clinic'
-                session['user_name'] = 'ผู้ดูแลระบบคลังยา (Admin)'
-                session['user_picture'] = '/static/uploads/drugs/app_icon_192.png'
-                audit('LOGIN_PASSCODE', 'auth', '', 'admin@pharmacore.clinic', f'เข้าสู่ระบบด้วย Passcode ผ่านลิงก์ | IP: {_client_ip()}')
+            session['user_email'] = 'admin@pharmacore.clinic'
+            session['user_name'] = 'ผู้ดูแลระบบคลังยา (Admin)'
+            session['user_picture'] = '/static/uploads/drugs/app_icon_192.png'
+            audit('LOGIN_PASSCODE', 'auth', '', 'admin@pharmacore.clinic', f'เข้าสู่ระบบด้วย Passcode ผ่านลิงก์ | IP: {_client_ip()}')
         if not session.get('user_email'):
             is_browser_download = (
                 request.path.startswith('/api/auth/google/login')
@@ -161,6 +183,11 @@ def login_required(f):
                 return jsonify({"ok": False, "error": "กรุณาล็อกอินก่อนใช้งาน", "login_required": True}), 401
             next_target = request.full_path if request.query_string else request.path
             return redirect('/login?' + urllib.parse.urlencode({'next': next_target}))
+        # Remove sensitive passcode query parameters from browser page URLs after login
+        if (request.method == 'GET'
+                and not request.path.startswith('/api/')
+                and ('code' in request.args or 'passcode' in request.args)):
+            return redirect(_strip_code_query_url())
         return f(*args, **kwargs)
     return decorated
 
@@ -452,7 +479,7 @@ def export_stock_card_excel():
     start_date = request.args.get("start_date")
     end_date = request.args.get("end_date")
     unit_mode = (request.args.get("unit_mode") or "auto").strip().lower()
-    opening_sign = request.args.get("opening_sign") or Config.ORG_OPENING_SIGN
+    opening_sign = request.args.get("opening_sign") if "opening_sign" in request.args else Config.ORG_OPENING_SIGN
     data = database.get_stock_card_data(drug_id, start_date, end_date, unit_mode=unit_mode)
     if not data:
         return jsonify({"ok": False, "error": "ไม่พบข้อมูลยา"}), 404
@@ -574,8 +601,11 @@ def export_stock_card_excel():
             tx_price_val = round(float(tx.get("balance") or 0) * float(tx.get("price") or unit_cost or 0), 2)
         try:
             tp_num = float(tx_price_val)
-            if tp_num <= 0:
+            bal_num_tx = float(tx.get("balance") or 0)
+            if tp_num < 0 or (tp_num == 0 and bal_num_tx != 0):
                 tx_price_cell = "-"
+            elif tp_num == 0:
+                tx_price_cell = 0
             elif tp_num.is_integer():
                 tx_price_cell = int(tp_num)
             else:
@@ -679,20 +709,72 @@ def api_daily_requisition_data():
     available_dates = database.get_daily_requisition_available_dates()
     return jsonify({"ok": True, "data": data, "available_dates": available_dates})
 
-@app.route("/api/daily-requisition/export-excel", methods=["GET"])
+@app.route("/api/daily-requisition/export-excel", methods=["GET", "POST"])
 @login_required
 def export_daily_requisition_excel():
-    date_val = request.args.get("date")
+    payload = _json_dict() if request.method == "POST" else {}
+    date_val = (payload.get("date") if request.method == "POST" else request.args.get("date"))
     if date_val and not database.normalize_ymd(date_val):
         return jsonify({"ok": False, "error": "รูปแบบวันที่ไม่ถูกต้อง (ใช้ YYYY-MM-DD)"}), 400
     data = database.get_daily_requisition_data(date_val)
     if not data:
         return jsonify({"ok": False, "error": "ไม่พบข้อมูลสำหรับวันที่ระบุ"}), 404
 
-    requester = request.args.get("requester") or data["requester_name"]
-    dispenser = request.args.get("dispenser") or data["dispenser_name"]
-    authorizer = request.args.get("authorizer") or data["authorizer_name"]
-    receiver = request.args.get("receiver") or data["receiver_name"]
+    if request.method == "POST":
+        if payload.get("hospital_name"):
+            h_name = str(payload["hospital_name"]).strip()
+            if h_name.startswith("จากหน่วยงาน"):
+                h_name = h_name[len("จากหน่วยงาน"):].strip()
+            if h_name:
+                data["hospital_name"] = h_name
+        if payload.get("day"):
+            data["day"] = str(payload["day"]).strip()
+        if payload.get("month_thai"):
+            data["month_thai"] = str(payload["month_thai"]).strip()
+        if payload.get("year_be"):
+            data["year_be"] = str(payload["year_be"]).strip()
+        for k_src, k_dst in [
+            ("requester", "requester_name"),
+            ("dispenser", "dispenser_name"),
+            ("authorizer", "authorizer_name"),
+            ("receiver", "receiver_name"),
+            ("requester_title", "requester_title"),
+            ("dispenser_title", "dispenser_title"),
+            ("authorizer_title", "authorizer_title"),
+            ("receiver_title", "receiver_title"),
+        ]:
+            if k_src in payload and payload[k_src] is not None:
+                val = str(payload[k_src]).strip()
+                if k_src.endswith("_title") and val.startswith("ตำแหน่ง"):
+                    val = val[len("ตำแหน่ง"):].strip()
+                if val:
+                    data[k_dst] = val
+        if isinstance(payload.get("items"), list):
+            custom_items = []
+            for row in payload["items"]:
+                if not isinstance(row, dict):
+                    continue
+                name_v = str(row.get("name") or "").strip()
+                unit_v = str(row.get("unit") or "").strip()
+                q_req_v = str(row.get("qty_requested") if row.get("qty_requested") is not None else "").strip()
+                q_disp_v = str(row.get("qty_dispensed") if row.get("qty_dispensed") is not None else "").strip()
+                rem_v = str(row.get("remaining_stock") if row.get("remaining_stock") is not None else "").strip()
+                remk_v = str(row.get("remark") or "").strip()
+                if any([name_v, unit_v, q_req_v, q_disp_v, rem_v, remk_v]):
+                    custom_items.append({
+                        "name": name_v,
+                        "unit": unit_v,
+                        "qty_requested": q_req_v,
+                        "qty_dispensed": q_disp_v,
+                        "remaining_stock": rem_v,
+                        "remark": remk_v,
+                    })
+            data["items"] = custom_items
+
+    requester = data["requester_name"] if request.method == "POST" else (request.args.get("requester") or data["requester_name"])
+    dispenser = data["dispenser_name"] if request.method == "POST" else (request.args.get("dispenser") or data["dispenser_name"])
+    authorizer = data["authorizer_name"] if request.method == "POST" else (request.args.get("authorizer") or data["authorizer_name"])
+    receiver = data["receiver_name"] if request.method == "POST" else (request.args.get("receiver") or data["receiver_name"])
 
     import openpyxl
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -749,7 +831,7 @@ def export_daily_requisition_excel():
         ws.cell(row=r_idx, column=4, value=it.get("qty_requested") if it.get("qty_requested") not in (None, "") else "").alignment = align_center
         ws.cell(row=r_idx, column=5, value=it.get("qty_dispensed") if it.get("qty_dispensed") not in (None, "") else "").alignment = align_center
         ws.cell(row=r_idx, column=6, value=it.get("remaining_stock", 0)).alignment = align_center
-        ws.cell(row=r_idx, column=7, value="").alignment = align_left
+        ws.cell(row=r_idx, column=7, value=it.get("remark", "")).alignment = align_left
         for c in range(1, 8):
             ws.cell(row=r_idx, column=c).border = border_thin
             ws.cell(row=r_idx, column=c).font = font_regular
@@ -1069,12 +1151,39 @@ def scan_lookup():
             "scanned_lot": lot_number
         })
 
-def trigger_bg_sheet_sync():
+_sheet_sync_lock = threading.Lock()
+_last_inventory_sheet_sync = 0.0
+_pending_inventory_timer = None
+
+def _schedule_trailing_inventory_sync(delay: float = 15.0):
+    global _pending_inventory_timer
+    with _sheet_sync_lock:
+        if _pending_inventory_timer is not None and _pending_inventory_timer.is_alive():
+            return
+        def _flush():
+            global _last_inventory_sheet_sync, _pending_inventory_timer
+            try:
+                with _sheet_sync_lock:
+                    _last_inventory_sheet_sync = time.time()
+                    _pending_inventory_timer = None
+                google_sync.sync_all_drugs_to_sheet(database.get_all_drugs())
+            except Exception as exc:
+                logger.warning(f"Trailing inventory sheet sync error: {exc}")
+        t = threading.Timer(delay, _flush)
+        t.daemon = True
+        _pending_inventory_timer = t
+        t.start()
+
+def trigger_bg_sheet_sync(include_logs: bool = False):
     """Run Google Sheet sync in daemon thread so API responses are lightning fast."""
-    import threading
     def _run():
+        global _last_inventory_sheet_sync
         try:
+            with _sheet_sync_lock:
+                _last_inventory_sheet_sync = time.time()
             google_sync.sync_all_drugs_to_sheet(database.get_all_drugs())
+            if include_logs:
+                google_sync.sync_all_dispensing_logs(database.get_dispensing_logs(limit=100000))
         except Exception as e:
             logger.warning(f"Background sheet sync error: {e}")
     threading.Thread(target=_run, daemon=True).start()
@@ -1388,11 +1497,18 @@ def dispense_stock():
         global _last_inventory_sheet_sync
         try:
             google_sync.append_dispensing_log(res)
-            # Throttle full inventory rewrite to prevent hitting Google API quotas
-            now = time.time()
-            if '_last_inventory_sheet_sync' not in globals() or now - _last_inventory_sheet_sync > 15.0:
-                _last_inventory_sheet_sync = now
+            # Throttle full inventory rewrite to prevent hitting Google API quotas,
+            # while scheduling a trailing sync so rapid dispenses don't leave stale sheets.
+            do_now = False
+            with _sheet_sync_lock:
+                now = time.time()
+                if now - _last_inventory_sheet_sync > 15.0:
+                    _last_inventory_sheet_sync = now
+                    do_now = True
+            if do_now:
                 google_sync.sync_all_drugs_to_sheet(database.get_all_drugs())
+            else:
+                _schedule_trailing_inventory_sync(15.0)
         except Exception as e:
             logger.error(f"Error syncing to sheet after dispense: {e}")
 
@@ -1536,7 +1652,7 @@ def void_dispense(log_id):
     audit('VOID_DISPENSE', 'dispense_log', log_id, result.get('drug_name', ''),
           f"ยกเลิกการจ่าย คืนยา {result.get('quantity_restored')} หน่วย | คงเหลือใหม่: {result.get('new_stock')} | เหตุผล: {reason}")
 
-    trigger_bg_sheet_sync()
+    trigger_bg_sheet_sync(include_logs=True)
 
     return jsonify({
         "ok": True,
@@ -1575,12 +1691,41 @@ def update_dispense_log(log_id):
     data = _json_dict()
     qty_in = data.get("quantity")
     if qty_in is not None:
-        if not _is_finite_num(qty_in):
+        try:
+            q_num = float(qty_in)
+            if not math.isfinite(q_num) or q_num <= 0:
+                return jsonify({"ok": False, "error": "จำนวนที่ตัดจ่ายต้องมากกว่า 0"}), 400
+        except (TypeError, ValueError):
             return jsonify({"ok": False, "error": "จำนวนที่ตัดจ่ายต้องเป็นตัวเลขมากกว่า 0"}), 400
+
     patient_in = _clean_text(data["patient_name"], 150) if data.get("patient_name") is not None else None
     disp_in = _clean_text(data["dispensed_by"], 100) if data.get("dispensed_by") is not None else None
     notes_in = _clean_text(data["notes"], 500) if data.get("notes") is not None else None
     ch_in = _clean_channel(data["channel"], "WEB_MANUAL") if data.get("channel") is not None else None
+
+    if qty_in is not None:
+        existing_log = database.get_dispensing_log_by_id(log_id)
+        if not existing_log:
+            return jsonify({"ok": False, "error": f"ไม่พบรายการจ่ายยารหัส #{log_id}"}), 404
+        drug_id = existing_log.get("drug_id")
+        drug_row = database.get_drug_by_id(drug_id) if drug_id else None
+        pack_size = (drug_row or {}).get("pack_size") or 0
+        pack_unit = ((drug_row or {}).get("pack_unit") or "กล่อง").strip() or "กล่อง"
+        cur_notes = notes_in if notes_in is not None else (existing_log.get("notes") or "")
+        # Strip any stale [จ่าย N <pack_unit>] tag before re-applying accurately
+        cleaned_notes = re.sub(r'\s*\[จ่าย\s+[^\]]+\]', '', cur_notes).strip()
+        if str(data.get("input_unit") or "").lower() == "pack":
+            if not pack_size or pack_size <= 1:
+                return jsonify({"ok": False, "error": "ยานี้ยังไม่ได้ตั้ง 'จำนวนต่อกล่อง' จึงแก้ไขเป็นกล่องไม่ได้"}), 400
+            q_pack = float(qty_in)
+            q_base = round(q_pack * pack_size, 6)
+            qty_in = int(q_base) if float(q_base).is_integer() else q_base
+            pack_tag = f"[จ่าย {q_pack:g} {pack_unit}]"
+            notes_in = f"{cleaned_notes} {pack_tag}".strip()
+        elif notes_in is not None:
+            notes_in = cleaned_notes
+        elif cleaned_notes != cur_notes:
+            notes_in = cleaned_notes
 
     success, res = database.update_dispensing_log(
         log_id=log_id,
@@ -1598,7 +1743,7 @@ def update_dispense_log(log_id):
     audit('EDIT_DISPENSE', 'dispense_log', log_id, res.get('drug_name', ''),
           f"แก้ไขรายการจ่าย #{log_id}: จำนวน {res.get('quantity')} {res.get('unit','')} | ผู้รับ: {res.get('patient_name','')} | วันที่: {res.get('created_at','')}")
 
-    trigger_bg_sheet_sync()
+    trigger_bg_sheet_sync(include_logs=True)
     return jsonify({"ok": True, "log": res, "message": "แก้ไขรายการจ่ายยาเรียบร้อยแล้ว"})
 
 # ─────────────────────────────────────────────────────────────
@@ -2707,7 +2852,7 @@ def view_batch_requisition():
         start_date=start_date,
         end_date=end_date
     )
-    logs = [l for l in logs if not l.get("is_voided")]
+    logs = list(reversed([l for l in logs if not l.get("is_voided")]))
 
     if not logs:
         return "ไม่พบข้อมูลรายการเบิกจ่ายตามเงื่อนไขที่เลือก (หรือรายการทั้งหมดถูกยกเลิกแล้ว)", 404
@@ -2804,7 +2949,7 @@ def view_prescription_batch_requisition(batch_id):
 
     patient_raw = (first_log.get("patient_name") or "").strip()
     patient_name = patient_raw if patient_raw and patient_raw != "-" else "-"
-    requester_dept = "แผนกตรวจรักษา / หอผู้ป่วยสามัญ"
+    requester_dept = (first_log.get("requester_dept") or "").strip() or "แผนกตรวจรักษา / หอผู้ป่วยสามัญ"
     channel_label = "ใบสั่งยาอิเล็กทรอนิกส์ (Rx Cart)"
 
     _t = _requisition_totals(logs)

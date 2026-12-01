@@ -1953,6 +1953,10 @@ async function voidDispense(logId, drugName, qty) {
     }
 }
 
+let _editDispensePackSize = 0;
+let _editDispensePackUnit = 'กล่อง';
+let _editDispenseBaseUnit = 'หน่วย';
+
 async function openEditDispenseModal(logId) {
     try {
         const res = await fetch(`/api/dispense/logs/${logId}`);
@@ -1970,7 +1974,37 @@ async function openEditDispenseModal(logId) {
         document.getElementById('editDispensePreviewCode').innerText = log.drug_code || '-';
         document.getElementById('editDispensePreviewName').innerText = log.drug_name || '-';
         document.getElementById('editDispensePreviewLot').innerText = log.lot_number || '-';
-        document.getElementById('editDispenseUnitLabel').innerText = log.unit || 'หน่วย';
+
+        const drug = typeof allDrugs !== 'undefined' ? allDrugs.find(d => Number(d.id) === Number(log.drug_id)) : null;
+        const psVal = Number(drug?.pack_size || log.pack_size || 0);
+        _editDispensePackSize = psVal > 1 ? psVal : 0;
+        _editDispensePackUnit = (drug?.pack_unit || log.pack_unit || 'กล่อง').trim() || 'กล่อง';
+        _editDispenseBaseUnit = (drug?.unit || log.unit || 'หน่วย').trim() || 'หน่วย';
+
+        const unitSel = document.getElementById('editDispenseUnitSelect');
+        const unitLabel = document.getElementById('editDispenseUnitLabel');
+        const baseQty = Number(log.quantity || 0);
+        let usePack = false;
+        if (_editDispensePackSize > 1 && unitSel) {
+            const noteHasPack = String(log.notes || '').includes('[จ่าย ');
+            const exactMult = baseQty >= _editDispensePackSize && Math.abs((baseQty / _editDispensePackSize) - Math.round(baseQty / _editDispensePackSize)) < 1e-6;
+            usePack = noteHasPack || exactMult;
+            unitSel.innerHTML = `<option value="pack">${escapeHtml(_editDispensePackUnit)}</option><option value="unit">${escapeHtml(_editDispenseBaseUnit)}</option>`;
+            unitSel.value = usePack ? 'pack' : 'unit';
+            unitSel.dataset.mode = unitSel.value;
+            unitSel.style.display = '';
+            if (unitLabel) unitLabel.style.display = 'none';
+        } else {
+            if (unitSel) {
+                unitSel.innerHTML = '';
+                unitSel.dataset.mode = 'unit';
+                unitSel.style.display = 'none';
+            }
+            if (unitLabel) {
+                unitLabel.innerText = _editDispenseBaseUnit;
+                unitLabel.style.display = '';
+            }
+        }
 
         let dtVal = '';
         if (log.created_at) {
@@ -1978,7 +2012,9 @@ async function openEditDispenseModal(logId) {
         }
         document.getElementById('editDispenseCreatedAt').value = dtVal;
 
-        document.getElementById('editDispenseQty').value = log.quantity;
+        document.getElementById('editDispenseQty').value = usePack
+            ? Math.round((baseQty / _editDispensePackSize) * 10000) / 10000
+            : baseQty;
         document.getElementById('editDispensePatient').value = log.patient_name || '';
         document.getElementById('editDispenseDispensedBy').value = log.dispensed_by || '';
         document.getElementById('editDispenseNotes').value = log.notes || '';
@@ -2004,14 +2040,35 @@ function closeEditDispenseModal() {
     }
 }
 
+function onEditDispenseUnitChange() {
+    const sel = document.getElementById('editDispenseUnitSelect');
+    const qtyInp = document.getElementById('editDispenseQty');
+    if (!sel || _editDispensePackSize <= 1 || !qtyInp) return;
+    const prev = sel.dataset.mode || 'unit';
+    const next = sel.value;
+    if (prev !== next && qtyInp.value) {
+        const qv = parseFloat(qtyInp.value);
+        if (!isNaN(qv) && qv > 0) {
+            qtyInp.value = next === 'pack'
+                ? Math.round((qv / _editDispensePackSize) * 10000) / 10000
+                : Math.round(qv * _editDispensePackSize * 10000) / 10000;
+        }
+    }
+    sel.dataset.mode = next;
+    onEditDispenseQtyChange();
+}
+
 function onEditDispenseQtyChange() {
     const orig = parseFloat(document.getElementById('editDispenseOriginalQty')?.value || '0');
-    const cur = parseFloat(document.getElementById('editDispenseQty')?.value || '0');
+    const rawCur = parseFloat(document.getElementById('editDispenseQty')?.value || '0');
+    const sel = document.getElementById('editDispenseUnitSelect');
+    const usesPack = sel && sel.style.display !== 'none' && sel.value === 'pack' && _editDispensePackSize > 1;
+    const cur = usesPack ? (Math.round(rawCur * _editDispensePackSize * 1000000) / 1000000) : rawCur;
     const hint = document.getElementById('editDispenseQtyHint');
     if (!hint) return;
 
     const btnSubmitEdit = document.getElementById('btnSubmitEditDispense');
-    if (isNaN(cur) || cur <= 0) {
+    if (isNaN(rawCur) || rawCur <= 0) {
         hint.style.display = 'block';
         hint.style.background = '#FEE2E2';
         hint.style.color = '#B91C1C';
@@ -2022,22 +2079,31 @@ function onEditDispenseQtyChange() {
     }
     if (btnSubmitEdit) btnSubmitEdit.disabled = false;
 
-    const diff = cur - orig;
+    const diff = Math.round((cur - orig) * 1000000) / 1000000;
+    const uLbl = escapeHtml(_editDispenseBaseUnit);
     if (diff === 0) {
-        hint.style.display = 'none';
+        if (usesPack) {
+            hint.style.display = 'block';
+            hint.style.background = 'var(--bg-subtle)';
+            hint.style.color = 'var(--text-muted)';
+            hint.style.border = '1px solid var(--border-default)';
+            hint.innerHTML = `= ${cur} ${uLbl} (1 ${escapeHtml(_editDispensePackUnit)} = ${_editDispensePackSize} ${uLbl})`;
+        } else {
+            hint.style.display = 'none';
+        }
     } else if (diff > 0) {
         hint.style.display = 'block';
         hint.style.background = '#FEF3C7';
         hint.style.color = '#B45309';
         hint.style.border = '1px solid #FDE68A';
-        hint.innerHTML = `<i class="fas fa-arrow-up"></i> ตัดจ่ายเพิ่ม <strong>+${diff}</strong> หน่วย (ระบบจะหักสต็อกในคลังเพิ่ม ${diff} หน่วย)`;
+        hint.innerHTML = `<i class="fas fa-arrow-up"></i> ตัดจ่ายเพิ่ม <strong>+${diff}</strong> ${uLbl} (ระบบจะหักสต็อกในคลังเพิ่ม ${diff} ${uLbl})`;
     } else {
         const restored = Math.abs(diff);
         hint.style.display = 'block';
         hint.style.background = '#D1FAE5';
         hint.style.color = '#047857';
         hint.style.border = '1px solid #A7F3D0';
-        hint.innerHTML = `<i class="fas fa-arrow-down"></i> ลดยอดตัดจ่ายลง <strong>${diff}</strong> หน่วย (ระบบจะ<strong>คืนยา ${restored} หน่วย</strong>กลับเข้าสต็อก)`;
+        hint.innerHTML = `<i class="fas fa-arrow-down"></i> ลดยอดตัดจ่ายลง <strong>${diff}</strong> ${uLbl} (ระบบจะ<strong>คืนยา ${restored} ${uLbl}</strong>กลับเข้าสต็อก)`;
     }
 }
 
@@ -2052,6 +2118,8 @@ async function saveEditDispense(e) {
         return;
     }
 
+    const sel = document.getElementById('editDispenseUnitSelect');
+    const inputUnit = (sel && sel.style.display !== 'none') ? sel.value : 'unit';
     const createdAt = document.getElementById('editDispenseCreatedAt')?.value || '';
     const patient = (document.getElementById('editDispensePatient')?.value || '').trim();
     const dispensedBy = (document.getElementById('editDispenseDispensedBy')?.value || '').trim();
@@ -2069,6 +2137,7 @@ async function saveEditDispense(e) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 quantity: qty,
+                input_unit: inputUnit,
                 created_at: createdAt,
                 patient_name: patient,
                 dispensed_by: dispensedBy,

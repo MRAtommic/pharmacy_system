@@ -163,6 +163,7 @@ def init_db():
                 voided_by TEXT DEFAULT '',
                 voided_at TEXT DEFAULT '',
                 batch_id TEXT DEFAULT '',
+                requester_dept TEXT DEFAULT '',
                 unit_price REAL,
                 unit_cost REAL,
                 FOREIGN KEY (drug_id) REFERENCES drugs (id) ON DELETE SET NULL
@@ -174,7 +175,8 @@ def init_db():
             ("lot_id", "INTEGER"), ("lot_number", "TEXT DEFAULT ''"),
             ("is_voided", "INTEGER DEFAULT 0"), ("void_reason", "TEXT DEFAULT ''"),
             ("voided_by", "TEXT DEFAULT ''"), ("voided_at", "TEXT DEFAULT ''"),
-            ("batch_id", "TEXT DEFAULT ''"), ("lot_allocations", "TEXT DEFAULT ''"),
+            ("batch_id", "TEXT DEFAULT ''"), ("requester_dept", "TEXT DEFAULT ''"),
+            ("lot_allocations", "TEXT DEFAULT ''"),
             ("unit_price", "REAL"), ("unit_cost", "REAL"),
         ]:
             try:
@@ -1145,7 +1147,7 @@ def update_drug(drug_id, data):
             cur.execute(f"UPDATE drugs SET {', '.join(k + ' = ?' for k in pack_updates)} WHERE id = ?",
                          (*pack_updates.values(), drug_id))
 
-        # Keep primary FEFO lot synchronized when master lot/expiry/cost/location are edited
+        # Keep primary lot synchronized ONLY when a single lot exists (avoid overwriting a multi-lot drug's separate batch cost/lot/expiry)
         if any(k in data for k in ("lot_number", "expiry_date", "cost", "location")):
             cur.execute("""
                 SELECT * FROM drug_lots
@@ -1155,7 +1157,7 @@ def update_drug(drug_id, data):
                          expiry_date ASC, id ASC
             """, (drug_id,))
             lots = cur.fetchall()
-            if lots:
+            if len(lots) == 1:
                 primary = dict(lots[0])
                 p_id = primary["id"]
                 new_ln = primary["lot_number"]
@@ -1557,8 +1559,8 @@ def deduct_stock_batch(items, channel="WEB_RX_CART", dispensed_by="เจ้า�
                             drug_id, drug_code, drug_name, lot_id, lot_number, lot_allocations, quantity,
                             balance_before, balance_after, channel,
                             dispensed_by, patient_name, drive_file_id,
-                            drive_file_link, notes, synced_to_sheet, created_at, batch_id, unit_price, unit_cost
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, ?, ?, ?, ?)
+                            drive_file_link, notes, synced_to_sheet, created_at, batch_id, requester_dept, unit_price, unit_cost
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, ?, ?, ?, ?, ?)
                     """, (
                         d_id,
                         drug_dict["code"],
@@ -1575,6 +1577,7 @@ def deduct_stock_batch(items, channel="WEB_RX_CART", dispensed_by="เจ้า�
                         item_note,
                         log_created_at,
                         batch_id,
+                        requester_dept,
                         float(drug_dict.get("price") or 0.0),
                         float(drug_dict.get("cost") or 0.0)
                     ))
@@ -1750,6 +1753,9 @@ def get_dispensing_log_by_id(log_id):
             COALESCE(drugs.category, '-') AS category,
             COALESCE(drugs.generic_name, '') AS generic_name,
             COALESCE(drugs.location, 'ตู้ยาคลินิก') AS location,
+            drugs.pack_size AS pack_size,
+            COALESCE(drugs.pack_unit, 'กล่อง') AS pack_unit,
+            COALESCE(drugs.default_dispense_mode, '') AS default_dispense_mode,
             COALESCE(dispensing_logs.unit_price, drugs.price, 0) AS price,
             COALESCE(dispensing_logs.unit_cost, drugs.cost, 0) AS cost
         FROM dispensing_logs

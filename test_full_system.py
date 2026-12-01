@@ -538,7 +538,118 @@ class PharmaCoreSystemTestSuite(unittest.TestCase):
         res_nan = self.client.post("/api/dispense", json={"drug_id": d_bt["id"], "quantity": float("nan")})
         self.assertEqual(res_nan.status_code, 400)
 
-        print("  ✓ All regression fixes (7.1-7.14) verified.")
+        # 7.15 Multi-lot update_drug must NOT overwrite lots[0] cost/lot/expiry
+        d_ml = database.add_drug({
+            "code": "REG-ML-01", "name": "Multi Lot Drug", "stock_qty": 10,
+            "unit": "เม็ด", "lot_number": "LOT-A1", "cost": 2.0, "price": 5.0,
+            "expiry_date": "2028-01-01",
+        })
+        database.stock_in(d_ml["id"], 20, lot_number="LOT-B2", cost_per_unit=3.0, expiry_date="2029-01-01")
+        database.update_drug(d_ml["id"], {"cost": 99.0, "lot_number": "OVERWRITE", "expiry_date": "2035-12-31"})
+        ml_lots = database.get_drug_lots(d_ml["id"])
+        self.assertEqual(len(ml_lots), 2)
+        self.assertEqual(ml_lots[0]["lot_number"], "LOT-A1")
+        self.assertEqual(ml_lots[0]["cost_per_unit"], 2.0)
+
+        # 7.16 Edit dispense log with input_unit=pack converts & rewrites [จ่าย N pack_unit]
+        d_ed = database.add_drug({
+            "code": "REG-ED-01", "name": "Edit Pack Drug", "stock_qty": 100,
+            "unit": "เม็ด", "pack_size": 10, "pack_unit": "กล่อง",
+            "default_dispense_mode": "pack", "cost": 5.0, "price": 10.0,
+        })
+        disp_ed = self.client.post("/api/dispense", json={
+            "drug_id": d_ed["id"], "quantity": 2, "input_unit": "pack",
+            "patient_name": "Edit Pack Patient", "notes": "OPD"
+        })
+        self.assertEqual(disp_ed.status_code, 200)
+        ed_log_id = disp_ed.get_json()["result"]["log_id"]
+        self.assertIn("[จ่าย 2 กล่อง]", disp_ed.get_json()["result"].get("notes") or database.get_dispensing_log_by_id(ed_log_id)["notes"])
+        # Edit to 3 packs = 30 units
+        put_pk = self.client.put(f"/api/dispense/logs/{ed_log_id}", json={
+            "quantity": 3, "input_unit": "pack", "notes": "OPD [จ่าย 2 กล่อง]"
+        })
+        self.assertEqual(put_pk.status_code, 200)
+        updated_log = put_pk.get_json()["log"]
+        self.assertEqual(updated_log["quantity"], 30)
+        self.assertIn("[จ่าย 3 กล่อง]", updated_log["notes"])
+        self.assertNotIn("[จ่าย 2 กล่อง]", updated_log["notes"])
+        self.assertEqual(database.get_drug_by_id(d_ed["id"])["stock_qty"], 70)
+        # Switch edit to base units (5 เม็ด) -> strips [จ่าย ...] tag
+        put_bs = self.client.put(f"/api/dispense/logs/{ed_log_id}", json={
+            "quantity": 5, "input_unit": "base"
+        })
+        self.assertEqual(put_bs.status_code, 200)
+        self.assertEqual(put_bs.get_json()["log"]["quantity"], 5)
+        self.assertNotIn("[จ่าย", put_bs.get_json()["log"]["notes"])
+        self.assertEqual(database.get_drug_by_id(d_ed["id"])["stock_qty"], 95)
+
+        # 7.17 Batch requester_dept persisted + batch slip ASC order
+        d_ord1 = database.add_drug({"code": "REG-ORD-1", "name": "Alpha Order Drug", "stock_qty": 20, "unit": "เม็ด", "price": 2.0})
+        d_ord2 = database.add_drug({"code": "REG-ORD-2", "name": "Beta Order Drug", "stock_qty": 20, "unit": "เม็ด", "price": 3.0})
+        r_b2 = self.client.post("/api/dispense/batch", json={
+            "items": [{"drug_id": d_ord1["id"], "quantity": 1}, {"drug_id": d_ord2["id"], "quantity": 2}],
+            "patient_name": "Ward Patient",
+            "requester_dept": "แผนกฉุกเฉิน ER ชั้น 1",
+            "channel": "RX_ORDER_TEST"
+        })
+        self.assertEqual(r_b2.status_code, 200)
+        b2_id = r_b2.get_json()["batch_id"]
+        b2_html = self.client.get(f"/api/dispense/requisition/batch/{b2_id}").data.decode("utf-8")
+        self.assertIn("แผนกฉุกเฉิน ER ชั้น 1", b2_html)
+        batch_range_res = self.client.get("/api/dispense/requisition-batch?channel=RX_ORDER_TEST")
+        self.assertEqual(batch_range_res.status_code, 200)
+        batch_range_html = batch_range_res.data.decode("utf-8")
+        self.assertIn("Alpha Order Drug", batch_range_html)
+        self.assertLess(batch_range_html.find("Alpha Order Drug"), batch_range_html.find("Beta Order Drug"))
+
+        # 7.18 POST /api/daily-requisition/export-excel custom rows + intentionally blank opening_sign
+        r_dr_post = self.client.post("/api/daily-requisition/export-excel", json={
+            "date": "2026-12-01",
+            "hospital_name": "รพ.สต.ทดสอบระบบ",
+            "requester": "ผู้เบิกทดสอบ",
+            "items": [{
+                "name": "Edited Custom Drug", "unit": "กล่อง",
+                "qty_requested": "4", "qty_dispensed": "3", "remaining_stock": "7", "remark": "ส่งด่วน"
+            }]
+        })
+        self.assertEqual(r_dr_post.status_code, 200)
+        wb_dr = openpyxl.load_workbook(io.BytesIO(r_dr_post.data))
+        ws_dr = wb_dr.active
+        self.assertEqual(ws_dr.cell(row=7, column=2).value, "Edited Custom Drug")
+        self.assertEqual(ws_dr.cell(row=7, column=7).value, "ส่งด่วน")
+
+        r_sc_blank_sign = self.client.get(f"/api/stock-card/export-excel?drug_id={d_ed['id']}&opening_sign=")
+        self.assertEqual(r_sc_blank_sign.status_code, 200)
+        wb_sc = openpyxl.load_workbook(io.BytesIO(r_sc_blank_sign.data))
+        ws_sc = wb_sc.active
+        self.assertIn(ws_sc.cell(row=8, column=8).value, (None, ""))
+
+        # 7.19 OCR ignores label packaging noise ("บรรจุ 100 เม็ด", "1x500")
+        import ocr_service
+        from unittest.mock import patch
+        database.add_drug({"code": "REG-OCR-01", "name": "Paracetamol 500mg Tab", "stock_qty": 100, "unit": "เม็ด"})
+        with patch.object(ocr_service, "extract_text_from_image", return_value="Paracetamol 500mg Tab บรรจุ 100 เม็ด ขนาด 1x100"), \
+             patch.object(ocr_service, "detect_code_from_image", return_value=None):
+            res_noise = ocr_service.parse_drug_from_image(b"dummy")
+            self.assertTrue(res_noise["success"])
+            self.assertEqual(res_noise["quantity"], 1)
+        with patch.object(ocr_service, "extract_text_from_image", return_value="Paracetamol 500mg Tab บรรจุ 100 เม็ด จำนวน 5 เม็ด"), \
+             patch.object(ocr_service, "detect_code_from_image", return_value=None):
+            res_qty = ocr_service.parse_drug_from_image(b"dummy")
+            self.assertEqual(res_qty["quantity"], 5)
+
+        # 7.20 Security: ?code= URL redirect strips code from location; untrusted XFF ignored
+        import app as app_mod
+        anon_client = app.test_client()
+        expected_code = os.environ.get("STAFF_PASSCODE") or app_mod._LEGACY_DEFAULT_PASSCODE
+        r_redir = anon_client.get(f"/stock-card?drug_id={d_ed['id']}&code={expected_code}")
+        self.assertEqual(r_redir.status_code, 302)
+        self.assertNotIn("code=", r_redir.headers.get("Location", ""))
+        self.assertIn(f"/stock-card?drug_id={d_ed['id']}", r_redir.headers.get("Location", ""))
+        with app.test_request_context("/", headers={"X-Forwarded-For": "1.2.3.4"}, environ_base={"REMOTE_ADDR": "8.8.8.8"}):
+            self.assertEqual(app_mod._client_ip(), "8.8.8.8")
+
+        print("  ✓ All regression fixes (7.1-7.20) verified.")
 
     @classmethod
     def tearDownClass(cls):

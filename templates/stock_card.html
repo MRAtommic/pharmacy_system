@@ -986,6 +986,7 @@
         </div>
 
         <!-- 📊 Stock Ledger Table Grid -->
+        <div class="pack-note" id="packNoteLabel">{{ pack_note }}</div>
         <table class="ledger-table" id="ledgerTable">
             <thead>
                 <tr>
@@ -1216,6 +1217,8 @@
 
             // 1. Update header fields
             syncObStateFromCard(d);
+            const packNoteEl = document.getElementById('packNoteLabel');
+            if (packNoteEl) packNoteEl.textContent = d.pack_note || '';
             const genericEl = document.getElementById('metaGenericName');
             if (genericEl) genericEl.innerText = drug.generic_name || drug.name || '-';
 
@@ -1409,7 +1412,7 @@
             const endDate = document.getElementById('inputEndDate').value;
             const code = new URLSearchParams(window.location.search).get('code') || '';
             const signEl = document.getElementById('signOpeningBalance');
-            const openingSign = (signEl && signEl.innerText.trim()) ? signEl.innerText.trim() : {{ (opening_sign | default('')) | tojson }};
+            const openingSign = (signEl !== null) ? signEl.innerText.trim() : {{ (opening_sign | default('')) | tojson }};
             const fyEl = document.getElementById('textFiscalYear');
             const fiscalYear = (fyEl && fyEl.innerText.trim()) ? fyEl.innerText.trim() : '';
             const unitSel = document.getElementById('selectUnitMode');

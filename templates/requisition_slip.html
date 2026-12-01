@@ -212,7 +212,7 @@
             }
 
             .page-container {
-                margin: 128px auto 30px auto !important;
+                margin: 158px auto 30px auto !important;
                 width: calc(100% - 16px) !important;
                 max-width: 100% !important;
                 min-height: auto !important;
@@ -672,8 +672,28 @@
     </div>
 
     <script>
-        function saveAsHtml() {
-            const htmlContent = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+        async function saveAsHtml() {
+            const clone = document.documentElement.cloneNode(true);
+            const toolbar = clone.querySelector('.print-toolbar');
+            if (toolbar) toolbar.remove();
+            clone.querySelectorAll('script').forEach(s => s.remove());
+            clone.querySelectorAll('[contenteditable]').forEach(el => el.removeAttribute('contenteditable'));
+            const pageContainer = clone.querySelector('.page-container');
+            if (pageContainer) {
+                pageContainer.style.marginTop = '20px';
+            }
+            const garudaImg = clone.querySelector('img.garuda-logo');
+            if (garudaImg) {
+                try {
+                    const resp = await fetch('/static/img/garuda.svg');
+                    if (resp.ok) {
+                        const svgText = await resp.text();
+                        const b64 = btoa(unescape(encodeURIComponent(svgText)));
+                        garudaImg.setAttribute('src', 'data:image/svg+xml;base64,' + b64);
+                    }
+                } catch (e) {}
+            }
+            const htmlContent = '<!DOCTYPE html>\n' + clone.outerHTML;
             const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8;' });
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');

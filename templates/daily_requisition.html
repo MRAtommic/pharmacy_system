@@ -745,8 +745,7 @@
 
 
 
-                {% if available_dates %}
-                <div class="toolbar-item-date">
+                <div class="toolbar-item-date" id="quickDateContainer" {% if not available_dates %}style="display: none;"{% endif %}>
                     <select id="selectQuickDate" class="select-quick-date" onchange="onSelectQuickDate(this.value)" title="เลือกวันที่มีข้อมูลการเบิกจ่ายยาในระบบ">
                         <option value="">-- วันที่มีข้อมูลในระบบ ({{ available_dates | length }} วัน) --</option>
                         {% for ad in available_dates %}
@@ -756,7 +755,6 @@
                         {% endfor %}
                     </select>
                 </div>
-                {% endif %}
             </div>
         </div>
     </div>
@@ -905,31 +903,6 @@
     <script>
         const TOTAL_DOC_ROWS = 18;
 
-        function setPresetDate(preset) {
-            const dateInput = document.getElementById('inputRequisitionDate');
-            const now = new Date();
-            const fmtLocal = (dt) => {
-                const y = dt.getFullYear();
-                const m = String(dt.getMonth() + 1).padStart(2, '0');
-                const d = String(dt.getDate()).padStart(2, '0');
-                return `${y}-${m}-${d}`;
-            };
-            if (preset === 'today') {
-                dateInput.value = fmtLocal(now);
-            } else if (preset === 'yesterday') {
-                const yd = new Date(now);
-                yd.setDate(yd.getDate() - 1);
-                dateInput.value = fmtLocal(yd);
-            } else if (preset === 'sep30') {
-                const fyEndYear = now.getMonth() >= 9 ? now.getFullYear() : now.getFullYear() - 1;
-                dateInput.value = `${fyEndYear}-09-30`;
-            } else if (preset === 'sample') {
-                dateInput.value = fmtLocal(now);
-            }
-            syncQuickDateDropdown(dateInput.value);
-            refreshRequisitionDate();
-        }
-
         function onSelectQuickDate(val) {
             if (!val) return;
             const dateInput = document.getElementById('inputRequisitionDate');
@@ -968,7 +941,7 @@
                         alert(res.error || 'ไม่สามารถโหลดข้อมูลได้');
                         return;
                     }
-                    renderRequisitionData(res.data);
+                    renderRequisitionData(res.data, res.available_dates);
 
                     // Sync URL history
                     try {
@@ -985,8 +958,27 @@
                 });
         }
 
-        function renderRequisitionData(data) {
+        function updateQuickDateOptions(availableDates, selectedDate) {
+            const container = document.getElementById('quickDateContainer');
+            const sel = document.getElementById('selectQuickDate');
+            if (!sel || !Array.isArray(availableDates)) return;
+            if (container) {
+                container.style.display = availableDates.length > 0 ? '' : 'none';
+            }
+            let opts = `<option value="">-- วันที่มีข้อมูลในระบบ (${availableDates.length} วัน) --</option>`;
+            availableDates.forEach(ad => {
+                const selAttr = ad.date === selectedDate ? ' selected' : '';
+                opts += `<option value="${escapeHtml(ad.date)}"${selAttr}>${escapeHtml(ad.date)} (${Number(ad.count || 0)} รายการ)</option>`;
+            });
+            sel.innerHTML = opts;
+        }
+
+        function renderRequisitionData(data, availableDates) {
             if (!data) return;
+
+            if (Array.isArray(availableDates)) {
+                updateQuickDateOptions(availableDates, data.date);
+            }
 
             // 1. Update Thai Date in Header
             document.getElementById('textDay').innerText = data.day || '';
@@ -1086,21 +1078,75 @@
             setTimeout(updateSheetScaling, 50);
         }
 
-        function exportDailyRequisitionExcel() {
+        async function exportDailyRequisitionExcel() {
             const dateVal = document.getElementById('inputRequisitionDate').value;
             const code = new URLSearchParams(window.location.search).get('code') || '';
-            const reqName = (document.getElementById('nameRequester')?.innerText || '').replace(/[()]/g, '').trim();
-            const dispName = (document.getElementById('nameDispenser')?.innerText || '').replace(/[()]/g, '').trim();
-            const authName = (document.getElementById('nameAuthorizer')?.innerText || '').replace(/[()]/g, '').trim();
-            const recName = (document.getElementById('nameReceiver')?.innerText || '').replace(/[()]/g, '').trim();
+            const cleanCell = (cell) => (cell ? cell.innerText.replace(/\u00a0/g, ' ').trim() : '');
+            const cleanName = (id) => (document.getElementById(id)?.innerText || '').replace(/[()]/g, '').trim();
+            const cleanTitle = (id) => (document.getElementById(id)?.innerText || '').replace(/^ตำแหน่ง\s*/, '').trim();
+
+            const rows = [];
+            document.querySelectorAll('#requisitionTableBody tr').forEach(tr => {
+                const cells = tr.cells;
+                if (!cells || cells.length < 7) return;
+                const name = cleanCell(cells[1]);
+                const unit = cleanCell(cells[2]);
+                const qty_requested = cleanCell(cells[3]);
+                const qty_dispensed = cleanCell(cells[4]);
+                const remaining_stock = cleanCell(cells[5]);
+                const remark = cleanCell(cells[6]);
+                if (name || unit || qty_requested || qty_dispensed || remaining_stock || remark) {
+                    rows.push({ name, unit, qty_requested, qty_dispensed, remaining_stock, remark });
+                }
+            });
+
+            const payload = {
+                date: dateVal,
+                hospital_name: (document.getElementById('orgName')?.innerText || '').trim(),
+                day: (document.getElementById('textDay')?.innerText || '').trim(),
+                month_thai: (document.getElementById('textMonth')?.innerText || '').trim(),
+                year_be: (document.getElementById('textYear')?.innerText || '').trim(),
+                requester: cleanName('nameRequester'),
+                requester_title: cleanTitle('titleRequester'),
+                dispenser: cleanName('nameDispenser'),
+                dispenser_title: cleanTitle('titleDispenser'),
+                authorizer: cleanName('nameAuthorizer'),
+                authorizer_title: cleanTitle('titleAuthorizer'),
+                receiver: cleanName('nameReceiver'),
+                receiver_title: cleanTitle('titleReceiver'),
+                items: rows
+            };
+
+            let postUrl = '/api/daily-requisition/export-excel';
+            if (code) postUrl += `?code=${encodeURIComponent(code)}`;
+
+            try {
+                const res = await fetch(postUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const blob = await res.blob();
+                const dlUrl = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = dlUrl;
+                a.download = `daily_requisition_${(dateVal || '').replace(/-/g, '') || 'export'}.xlsx`;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(dlUrl);
+                return;
+            } catch (err) {
+                console.warn('POST Excel export failed, falling back to GET:', err);
+            }
 
             let exportUrl = `/api/daily-requisition/export-excel?date=${encodeURIComponent(dateVal)}`;
             if (code) exportUrl += `&code=${encodeURIComponent(code)}`;
-            if (reqName) exportUrl += `&requester=${encodeURIComponent(reqName)}`;
-            if (dispName) exportUrl += `&dispenser=${encodeURIComponent(dispName)}`;
-            if (authName) exportUrl += `&authorizer=${encodeURIComponent(authName)}`;
-            if (recName) exportUrl += `&receiver=${encodeURIComponent(recName)}`;
-
+            if (payload.requester) exportUrl += `&requester=${encodeURIComponent(payload.requester)}`;
+            if (payload.dispenser) exportUrl += `&dispenser=${encodeURIComponent(payload.dispenser)}`;
+            if (payload.authorizer) exportUrl += `&authorizer=${encodeURIComponent(payload.authorizer)}`;
+            if (payload.receiver) exportUrl += `&receiver=${encodeURIComponent(payload.receiver)}`;
             window.location.href = exportUrl;
         }
 
