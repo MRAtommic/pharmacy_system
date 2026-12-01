@@ -1107,6 +1107,7 @@ def edit_drug(drug_id):
     if not current:
         return jsonify({"ok": False, "error": "ไม่พบข้อมูลยาที่ต้องการแก้ไข"}), 404
 
+    new_stock_target = None
     if "stock_qty" in data and data["stock_qty"] is not None:
         try:
             sq = float(data["stock_qty"])
@@ -1115,17 +1116,26 @@ def edit_drug(drug_id):
         if sq < 0:
             return jsonify({"ok": False, "error": "จำนวนสต็อกต้องไม่ติดลบ"}), 400
         if abs(sq - float(current.get("stock_qty") or 0)) > 1e-9:
-            # The balance is the sum of the drug's lots and every change must leave a history record.
-            # Overwriting it here would be silently reverted by the next transaction and break the stock card.
-            return jsonify({
-                "ok": False,
-                "error": "ไม่สามารถแก้ยอดคงเหลือตรง ๆ ได้ กรุณาใช้ปุ่ม 'รับยาเข้าคลัง' (เพิ่มยอด) หรือ 'แก้ไขล็อตยา' (ปรับยอดรายล็อต) เพื่อให้ประวัติสต็อกถูกต้อง"
-            }), 400
-        data.pop("stock_qty")   # unchanged value: ignore
+            new_stock_target = sq
+        data.pop("stock_qty")   # update metadata first, then sync lots/ledger atomically below
 
     updated = database.update_drug(drug_id, data)
     if not updated:
         return jsonify({"ok": False, "error": "ไม่พบข้อมูลยาที่ต้องการแก้ไข"}), 404
+
+    if new_stock_target is not None:
+        u = current_user()
+        adj_by = (u.get("name") or u.get("email") or "ผู้ดูแลระบบคลังยา (Admin)") if u else "ผู้ดูแลระบบคลังยา (Admin)"
+        ok_adj, res_adj = database.adjust_drug_stock_total(
+            drug_id,
+            new_stock_target,
+            reason="แก้ไขยอดคงเหลือจากหน้าแก้ไขข้อมูลยา",
+            adjusted_by=adj_by,
+        )
+        if not ok_adj:
+            return jsonify({"ok": False, "error": res_adj}), 400
+        updated = database.get_drug_by_id(drug_id)
+
     audit('EDIT_DRUG', 'drug', drug_id, updated.get('name',''),
           f"แก้ไขข้อมูลยา | สต็อก: {updated.get('stock_qty','')} {updated.get('unit','')}")
     trigger_bg_sheet_sync()

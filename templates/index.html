@@ -14,7 +14,7 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     
     <!-- Design System Stylesheet -->
-    <link rel="stylesheet" href="{{ base_prefix | default('') }}/static/css/medical_theme.css?v=63.0">
+    <link rel="stylesheet" href="{{ base_prefix | default('') }}/static/css/medical_theme.css?v=64.0">
 
     <!-- Favicon & App Icons -->
     <link rel="icon" type="image/x-icon" href="{{ base_prefix | default('') }}/static/favicon.ico">
@@ -1900,7 +1900,7 @@
          MODAL: EDIT STOCK-IN LOG RETROSPECTIVELY (แก้ไขยาที่เพิ่มเข้าคลังย้อนหลัง)
          ───────────────────────────────────────────────────────────── -->
     <div class="modal-overlay" id="editStockInModal" onclick="if(event.target===this)closeEditStockInModal()">
-        <div class="modal-box" style="max-width: 580px; width: 95%;">
+        <div class="modal-box" style="max-width: 640px; width: 95%;">
             <div class="modal-header">
                 <div>
                     <h3 style="margin: 0; font-size: 1.1rem; font-weight: 700; color: var(--text-primary);">
@@ -1917,7 +1917,7 @@
                 <input type="hidden" id="editStockInDrugId">
                 <input type="hidden" id="editStockInOriginalQty">
 
-                <div class="modal-body" style="padding: 1.25rem;">
+                <div class="modal-body" style="padding: 1.25rem; overflow-x: hidden;">
                     <!-- Drug Badge Preview -->
                     <div style="padding: 0.75rem 1rem; background: var(--bg-subtle); border: 1px solid var(--border-default); border-radius: var(--radius-md); margin-bottom: 1rem;">
                         <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
@@ -1932,43 +1932,43 @@
                     </div>
 
                     <!-- Date & Quantity -->
-                    <div class="form-grid" style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.85rem; margin-bottom: 0.85rem;">
-                        <div class="form-group">
+                    <div class="form-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 0.85rem; margin-bottom: 0.85rem;">
+                        <div class="form-group" style="min-width: 0;">
                             <label class="form-label"><i class="far fa-clock"></i> วันที่และเวลาที่รับเข้า (ย้อนหลัง)</label>
-                            <div style="display: flex; gap: 0.4rem;">
-                                <input type="date" id="editStockInDate" class="form-input" required style="flex: 1.2;">
-                                <input type="time" id="editStockInTime" class="form-input" step="1" style="flex: 0.9;">
+                            <div style="display: flex; gap: 0.4rem; flex-wrap: wrap;">
+                                <input type="date" id="editStockInDate" class="form-input" required style="flex: 1 1 130px; min-width: 0;">
+                                <input type="time" id="editStockInTime" class="form-input" step="1" style="flex: 1 1 95px; min-width: 0;">
                             </div>
                         </div>
-                        <div class="form-group">
+                        <div class="form-group" style="min-width: 0;">
                             <label class="form-label"><i class="fas fa-boxes-stacked"></i> จำนวนที่รับเข้า *</label>
-                            <div style="display: flex; gap: 0.5rem;">
-                                <input type="number" id="editStockInQty" class="form-input" min="0.001" step="any" required oninput="calcEditStockInImpact()" style="flex: 1;">
-                                <select id="editStockInUnitSelect" class="form-select" style="display: none; width: 110px;" onchange="onEditStockInUnitChange()" title="กรอกจำนวนเป็นหน่วยไหน"></select>
+                            <div style="display: flex; gap: 0.4rem;">
+                                <input type="number" id="editStockInQty" class="form-input" min="0.001" step="any" required oninput="calcEditStockInImpact()" style="flex: 1; min-width: 0;">
+                                <select id="editStockInUnitSelect" class="form-select" style="display: none; width: 92px; flex-shrink: 0;" onchange="onEditStockInUnitChange()" title="กรอกจำนวนเป็นหน่วยไหน"></select>
                             </div>
-                            <small id="editStockInImpactHint" style="font-size: 0.725rem; color: var(--text-muted); display: block; margin-top: 3px;"></small>
+                            <small id="editStockInImpactHint" style="font-size: 0.725rem; color: var(--text-muted); display: block; margin-top: 3px; white-space: normal; word-break: break-word;"></small>
                         </div>
                     </div>
 
                     <!-- Lot & Expiry -->
-                    <div class="form-grid" style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.85rem; margin-bottom: 0.85rem;">
-                        <div class="form-group">
+                    <div class="form-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.85rem; margin-bottom: 0.85rem;">
+                        <div class="form-group" style="min-width: 0;">
                             <label class="form-label">เลขล็อต</label>
                             <input type="text" id="editStockInLot" class="form-input" placeholder="เช่น LOT-6807">
                         </div>
-                        <div class="form-group">
+                        <div class="form-group" style="min-width: 0;">
                             <label class="form-label">วันหมดอายุ</label>
                             <input type="date" id="editStockInExpiry" class="form-input">
                         </div>
                     </div>
 
                     <!-- Cost & Total -->
-                    <div class="form-grid" style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.85rem; margin-bottom: 0.85rem;">
-                        <div class="form-group">
+                    <div class="form-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 0.85rem; margin-bottom: 0.85rem;">
+                        <div class="form-group" style="min-width: 0;">
                             <label class="form-label" id="editStockInCostLabel">ราคาทุน (บาท)</label>
                             <input type="number" step="any" id="editStockInCost" class="form-input" placeholder="เว้นว่างเพื่อใช้ราคาทุนเดิม" oninput="calcEditStockInImpact()">
                         </div>
-                        <div class="form-group">
+                        <div class="form-group" style="min-width: 0;">
                             <label class="form-label">รวมทุน</label>
                             <input type="text" id="editStockInTotalCost" class="form-input" readonly style="background: var(--bg-subtle); color: var(--accent-strong); font-weight: 700;">
                         </div>
@@ -2454,6 +2454,6 @@
         window.CURRENT_USER_NAME = "{{ (current_user.name or current_user.email or '') | e }}";
         window.CURRENT_USER_EMAIL = "{{ (current_user.email or '') | e }}";
     </script>
-    <script src="{{ base_prefix | default('') }}/static/js/app.js?v=75.0"></script>
+    <script src="{{ base_prefix | default('') }}/static/js/app.js?v=76.0"></script>
 </body>
 </html>

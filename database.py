@@ -3398,6 +3398,108 @@ def list_db_backups():
         })
     return backups
 
+def adjust_drug_stock_total(drug_id: int, target_stock: float, reason: str = "แก้ไขยอดคงเหลือจากหน้าแก้ไขข้อมูลยา",
+                            adjusted_by: str = "ผู้ดูแลระบบคลังยา"):
+    """
+    Atomically adjust a drug's current stock_qty to `target_stock`, synchronizing `drug_lots`
+    and recording a `stock_adjustments` ledger entry so Stock Card and lot totals stay exact.
+    """
+    try:
+        target_val = float(target_stock)
+    except (TypeError, ValueError):
+        return False, "จำนวนสต็อกต้องเป็นตัวเลข"
+    if target_val < 0:
+        return False, "จำนวนสต็อกต้องไม่ติดลบ"
+    target_val = _clean_num(target_val)
+
+    with _db_write_lock:
+        conn = get_db()
+        cursor = conn.cursor()
+        now_str = get_now_str()
+        try:
+            with conn:
+                cursor.execute("SELECT * FROM drugs WHERE id = ?", (drug_id,))
+                d_row = cursor.fetchone()
+                if not d_row:
+                    conn.rollback()
+                    return False, "ไม่พบข้อมูลยา"
+                drug = dict(d_row)
+                cur_stock = float(drug.get("stock_qty") or 0.0)
+                delta = round(target_val - cur_stock, 6)
+                if abs(delta) <= 1e-9:
+                    return True, {"drug_id": drug_id, "delta": 0, "stock_qty": target_val}
+
+                cursor.execute("UPDATE drugs SET stock_qty = ?, updated_at = ? WHERE id = ?", (target_val, now_str, drug_id))
+                adj_lot = drug.get("lot_number") or ""
+                if delta > 0:
+                    cursor.execute("""
+                        SELECT id, lot_number FROM drug_lots
+                        WHERE drug_id = ? AND is_active = 1
+                        ORDER BY CASE WHEN expiry_date IS NULL OR expiry_date = '' THEN 1 ELSE 0 END,
+                                 expiry_date ASC, id ASC
+                        LIMIT 1
+                    """, (drug_id,))
+                    lot_row = cursor.fetchone()
+                    if lot_row:
+                        cursor.execute("""
+                            UPDATE drug_lots
+                            SET stock_qty = stock_qty + ?, initial_qty = initial_qty + ?, updated_at = ?
+                            WHERE id = ?
+                        """, (_clean_num(delta), _clean_num(delta), now_str, lot_row[0]))
+                        adj_lot = lot_row[1] or adj_lot
+                    else:
+                        adj_lot = adj_lot.strip() or f"LOT-{datetime.now(BANGKOK_TZ).strftime('%y%m%d')}"
+                        drug_code = drug.get("code") or ""
+                        cursor.execute("""
+                            INSERT INTO drug_lots (
+                                drug_id, lot_number, stock_qty, initial_qty, cost_per_unit,
+                                expiry_date, location, qr_payload, notes, created_at, updated_at, is_active
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                        """, (
+                            drug_id, adj_lot, _clean_num(delta), _clean_num(delta),
+                            float(drug.get("cost") or 0.0), drug.get("expiry_date") or "",
+                            drug.get("location") or "", f"{drug_code}#{adj_lot}" if drug_code else adj_lot,
+                            reason, now_str, now_str
+                        ))
+                else:
+                    rem = abs(delta)
+                    cursor.execute("""
+                        SELECT id, stock_qty, lot_number FROM drug_lots
+                        WHERE drug_id = ? AND is_active = 1 AND stock_qty > 0
+                        ORDER BY CASE WHEN expiry_date IS NULL OR expiry_date = '' THEN 1 ELSE 0 END,
+                                 expiry_date ASC, id ASC
+                    """, (drug_id,))
+                    lots = cursor.fetchall()
+                    if lots:
+                        adj_lot = lots[0][2] or adj_lot
+                    for l_id, l_qty, _ in lots:
+                        if rem <= 1e-9:
+                            break
+                        take = min(float(l_qty), rem)
+                        cursor.execute("""
+                            UPDATE drug_lots
+                            SET stock_qty = MAX(0, stock_qty - ?), updated_at = ?
+                            WHERE id = ?
+                        """, (_clean_num(take), now_str, l_id))
+                        rem -= take
+
+                cursor.execute("""
+                    INSERT INTO stock_adjustments (
+                        drug_id, lot_number, quantity_delta, reason, adjusted_by, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                """, (drug_id, adj_lot or "", _clean_num(delta), reason, adjusted_by, now_str))
+
+                _recalc_drug_weighted_cost_in_tx(cursor, drug_id, fallback_cost=drug.get("cost"), now_str=now_str)
+                sync_drug_master_fefo(drug_id, conn=conn)
+
+            return True, {"drug_id": drug_id, "delta": _clean_num(delta), "stock_qty": target_val}
+        except Exception as e:
+            conn.rollback()
+            return False, f"ไม่สามารถปรับยอดคงเหลือได้: {e}"
+        finally:
+            conn.close()
+
+
 def set_opening_balance(drug_id: int, new_opening_qty: float, fiscal_year: str = None,
                         start_date: str = None, end_date: str = None,
                         adjusted_by: str = "ผู้ดูแลระบบคลังยา"):

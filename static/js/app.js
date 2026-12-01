@@ -922,14 +922,14 @@ function openAddDrugModal() {
 function setDrugStockFieldMode(isEdit) {
     const input = document.getElementById('drugStockInput');
     if (!input) return;
-    input.readOnly = isEdit;
-    input.style.background = isEdit ? 'var(--bg-subtle)' : '';
-    input.style.cursor = isEdit ? 'not-allowed' : '';
-    input.title = isEdit ? 'แก้ยอดคงเหลือผ่านปุ่ม "รับยาเข้าคลัง" หรือแก้ไขล็อตยา เพื่อให้ประวัติสต็อกถูกต้อง' : '';
+    input.readOnly = false;
+    input.style.background = '';
+    input.style.cursor = '';
+    input.title = isEdit ? 'แก้ไขยอดคงเหลือได้โดยตรง (ระบบจะซิงค์ล็อตและประวัติปรับยอดให้อัตโนมัติ)' : '';
     const label = input.closest('.form-group')?.querySelector('.form-label');
-    if (label) label.textContent = isEdit ? 'จำนวนคงเหลือ (แก้ผ่านรับยาเข้า/แก้ไขล็อต)' : 'จำนวนสต็อกเริ่มต้น *';
+    if (label) label.textContent = isEdit ? 'จำนวนคงเหลือปัจจุบัน *' : 'จำนวนสต็อกเริ่มต้น *';
     const unitSel = document.getElementById('drugStockUnitSelect');
-    if (unitSel) unitSel.dataset.edit = isEdit ? '1' : '';   // the stock can only be typed when a drug is created
+    if (unitSel) unitSel.dataset.edit = isEdit ? '1' : '';   // keep existing stock in base unit when editing
     const obBtn = document.getElementById('btnOpenAdjustFromDrugModal');
     if (obBtn) obBtn.style.display = isEdit ? 'inline-flex' : 'none';
     const recDateGroup = document.getElementById('drugReceivedDateGroup');
@@ -1139,9 +1139,7 @@ async function saveDrug(e) {
         document.getElementById('drugPackSizeInput')?.focus();
         return;
     }
-    if (isEdit) {
-        delete payload.stock_qty;   // balance is managed through lots / receiving, never overwritten here
-    } else {
+    if (!isEdit) {
         const recDate = getVal('drugReceivedDateInput');
         if (recDate) payload.received_date = recDate;
         if (payload.pack_size) {
