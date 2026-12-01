@@ -393,7 +393,7 @@ class PharmaCoreSystemTestSuite(unittest.TestCase):
         self.assertEqual(sc_xls.status_code, 200)
         wb_sc = openpyxl.load_workbook(io.BytesIO(sc_xls.data))
         ws_sc = wb_sc.active
-        self.assertEqual(ws_sc.cell(row=6, column=6).value, 75)
+        self.assertEqual(ws_sc.cell(row=6, column=6).value, 15)
 
         inv_xls = self.client.get("/api/export/inventory")
         self.assertEqual(inv_xls.status_code, 200)
@@ -418,7 +418,58 @@ class PharmaCoreSystemTestSuite(unittest.TestCase):
         row_d1 = next(it for it in req_day1["items"] if it["drug_id"] == d_hist["id"])
         self.assertEqual(row_d1["remaining_stock"], 80)
 
-        print("  ✓ All regression fixes (7.1-7.8) verified.")
+        # 7.9 Stock Card Row 1 shows 1-box/unit price while Rows 2+ show remaining balance value
+        d_box = database.add_drug({
+            "code": "REG-BOX-01", "name": "Box Price Drug", "stock_qty": 3000,
+            "unit": "เม็ด", "pack_size": 100, "pack_unit": "กล่อง",
+            "cost": 0.3852, "price": 0.3852,
+        })
+        day_back = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%d")
+        day_now = datetime.now().strftime("%Y-%m-%d")
+        ok_in_today, res_in_today = database.stock_in(d_box["id"], 9000, lot_number="LOT-A", cost_per_unit=0.3852, created_at=f"{day_now} 10:00:00")
+        self.assertTrue(ok_in_today)
+        ok_out_today, res_out_today = database.deduct_stock(d_box["id"], 3000, created_at=f"{day_now} 11:00:00")
+        self.assertTrue(ok_out_today)
+        # Now backdate a receive BEFORE today's receive & dispense
+        ok_in_back, res_in_back = database.stock_in(d_box["id"], 3000, lot_number="LOT-A", cost_per_unit=0.3852, created_at=f"{day_back} 09:00:00")
+        self.assertTrue(ok_in_back)
+        self.assertEqual(res_in_back["balance_before"], 3000)
+        self.assertEqual(res_in_back["balance_after"], 6000)
+
+        # Verify logs sorted newest date first AND balances recomputed chronologically:
+        # init=3000 -> day_back(+3000: 3000->6000) -> today 10:00(+9000: 6000->15000) -> today 11:00(-3000: 15000->12000)
+        in_logs_b = database.get_stock_in_logs(limit=10, drug_id=d_box["id"])
+        self.assertEqual(in_logs_b[0]["id"], res_in_today["log_id"])
+        self.assertEqual(in_logs_b[0]["balance_before"], 6000)
+        self.assertEqual(in_logs_b[0]["balance_after"], 15000)
+        self.assertEqual(in_logs_b[1]["id"], res_in_back["log_id"])
+        self.assertEqual(in_logs_b[1]["balance_before"], 3000)
+        self.assertEqual(in_logs_b[1]["balance_after"], 6000)
+
+        out_logs_b = database.get_dispensing_logs(limit=10, drug_id=d_box["id"])
+        self.assertEqual(out_logs_b[0]["balance_before"], 15000)
+        self.assertEqual(out_logs_b[0]["balance_after"], 12000)
+
+        # Check SSR /stock-card HTML shows Row 1 per-box price (38.52) and backdated row
+        sc_html_res = self.client.get(f"/stock-card?drug_id={d_box['id']}")
+        self.assertEqual(sc_html_res.status_code, 200)
+        html_text = sc_html_res.data.decode("utf-8")
+        self.assertIn('id="cellOpeningPrice">38.52<', html_text)
+        self.assertIn('5,778', html_text)     # 150 boxes * 38.52 (exact integer)
+        self.assertIn('4,622.40', html_text)  # 120 boxes * 38.52
+
+        # 7.10 Editing a stock-in date into an earlier position recomputes chronological balances
+        ok_upd, _ = database.update_stock_in_log(res_in_today["log_id"], created_at=f"{day_back} 08:00:00")
+        self.assertTrue(ok_upd)
+        in_logs_after = database.get_stock_in_logs(limit=10, drug_id=d_box["id"])
+        self.assertEqual(in_logs_after[0]["id"], res_in_back["log_id"])  # 09:00 is now newer than 08:00
+        self.assertEqual(in_logs_after[1]["id"], res_in_today["log_id"])
+        self.assertEqual(in_logs_after[1]["balance_before"], 3000)
+        self.assertEqual(in_logs_after[1]["balance_after"], 12000)
+        self.assertEqual(in_logs_after[0]["balance_before"], 12000)
+        self.assertEqual(in_logs_after[0]["balance_after"], 15000)
+
+        print("  ✓ All regression fixes (7.1-7.10) verified.")
 
     @classmethod
     def tearDownClass(cls):

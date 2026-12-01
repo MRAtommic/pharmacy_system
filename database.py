@@ -1330,6 +1330,17 @@ def deduct_stock(drug_id_or_code, quantity, channel="WEB_MANUAL", dispensed_by="
                 ))
                 log_id = cursor.lastrowid
 
+                # Chronological balance recalculation only needed when backdated before later events
+                if _has_later_events_in_tx(cursor, drug["id"], log_created_at):
+                    _recompute_drug_log_balances_in_tx(cursor, drug["id"])
+                    cursor.execute("SELECT balance_before, balance_after FROM dispensing_logs WHERE id = ?", (log_id,))
+                    bal_row = cursor.fetchone()
+                    bal_before = _clean_num(bal_row[0]) if bal_row else current_stock
+                    bal_after = _clean_num(bal_row[1]) if bal_row else new_stock
+                else:
+                    bal_before = current_stock
+                    bal_after = new_stock
+
                 drug_price = float(drug.get("price") or 0.0)
                 drug_cost = float(drug.get("cost") or 0.0)
                 dispensed_total_price = qty_int * drug_price
@@ -1348,8 +1359,8 @@ def deduct_stock(drug_id_or_code, quantity, channel="WEB_MANUAL", dispensed_by="
                     "cost": drug_cost,
                     "total_price": dispensed_total_price,
                     "total_price_formatted": f"฿{dispensed_total_price:,.2f}",
-                    "balance_before": current_stock,
-                    "balance_after": new_stock,
+                    "balance_before": bal_before,
+                    "balance_after": bal_after,
                     "min_threshold": drug["min_threshold"],
                     "is_low_stock": new_stock <= drug["min_threshold"],
                     "channel": channel,
@@ -1547,6 +1558,19 @@ def deduct_stock_batch(items, channel="WEB_RX_CART", dispensed_by="เจ้า�
                         "created_at": log_created_at
                     })
 
+                recomputed_ids = set()
+                for recompute_did in list(dict.fromkeys(r["drug_id"] for r in dispensed_results)):
+                    if _has_later_events_in_tx(cursor, recompute_did, log_created_at):
+                        _recompute_drug_log_balances_in_tx(cursor, recompute_did)
+                        recomputed_ids.add(recompute_did)
+                for res_item in dispensed_results:
+                    if res_item["drug_id"] in recomputed_ids:
+                        cursor.execute("SELECT balance_before, balance_after FROM dispensing_logs WHERE id = ?", (res_item["log_id"],))
+                        b_row = cursor.fetchone()
+                        if b_row:
+                            res_item["balance_before"] = _clean_num(b_row[0])
+                            res_item["balance_after"] = _clean_num(b_row[1])
+
                 summary = {
                     "batch_id": batch_id,
                     "total_items": len(dispensed_results),
@@ -1650,7 +1674,7 @@ def get_dispensing_logs(limit=100, drug_id=None, date_filter=None, channel_filte
             query += " AND UPPER(dispensing_logs.channel) = ?"
             params.append(cf)
 
-    query += " ORDER BY dispensing_logs.id DESC LIMIT ?"
+    query += " ORDER BY dispensing_logs.created_at DESC, dispensing_logs.id DESC LIMIT ?"
     params.append(limit)
 
     cursor.execute(query, params)
@@ -1763,6 +1787,9 @@ def void_dispensing_log(log_id, reason="ยกเลิกรายการจ�
                     SET is_voided = 1, void_reason = ?, voided_by = ?, voided_at = ?
                     WHERE id = ?
                 """, (reason.strip(), voided_by.strip(), now, log_id))
+
+                if drug_id:
+                    _recompute_drug_log_balances_in_tx(cursor, drug_id)
 
                 return True, {
                     "log_id": log_id,
@@ -1931,6 +1958,9 @@ def update_dispensing_log(log_id, quantity=None, patient_name=None, dispensed_by
                     new_balance_after,
                     log_id
                 ))
+
+                if drug_id:
+                    _recompute_drug_log_balances_in_tx(cursor, drug_id)
 
                 cursor.execute("SELECT * FROM dispensing_logs WHERE id = ?", (log_id,))
                 updated_row = cursor.fetchone()
@@ -2163,6 +2193,16 @@ def stock_in(drug_id_or_code, quantity, lot_number="", cost_per_unit=None, expir
                 ))
                 log_id = cursor.lastrowid
 
+                if _has_later_events_in_tx(cursor, drug["id"], log_created_at):
+                    _recompute_drug_log_balances_in_tx(cursor, drug["id"])
+                    cursor.execute("SELECT balance_before, balance_after FROM stock_in_logs WHERE id = ?", (log_id,))
+                    bal_row = cursor.fetchone()
+                    bal_before = _clean_num(bal_row[0]) if bal_row else current_stock
+                    bal_after = _clean_num(bal_row[1]) if bal_row else new_stock
+                else:
+                    bal_before = current_stock
+                    bal_after = new_stock
+
                 result = {
                     "log_id": log_id,
                     "drug_id": drug["id"],
@@ -2172,8 +2212,8 @@ def stock_in(drug_id_or_code, quantity, lot_number="", cost_per_unit=None, expir
                     "lot_number": lot_no,
                     "quantity": qty_int,
                     "unit": drug.get("unit", "หน่วย"),
-                    "balance_before": current_stock,
-                    "balance_after": new_stock,
+                    "balance_before": bal_before,
+                    "balance_after": bal_after,
                     "cost_per_unit": unit_cost,
                     "total_cost": total_cost,
                     "supplier": supplier,
@@ -2182,7 +2222,7 @@ def stock_in(drug_id_or_code, quantity, lot_number="", cost_per_unit=None, expir
                     "received_by": received_by,
                     "image_url": drug.get("image_url", ""),
                     "notes": notes,
-                    "created_at": now
+                    "created_at": log_created_at
                 }
                 return True, result
         except Exception as e:
@@ -2225,7 +2265,7 @@ def get_stock_in_logs(limit=100, drug_id=None, date_filter=None, start_date=None
         query += " AND stock_in_logs.created_at LIKE ?"
         params.append(f"{date_filter}%")
 
-    query += " ORDER BY stock_in_logs.id DESC LIMIT ?"
+    query += " ORDER BY stock_in_logs.created_at DESC, stock_in_logs.id DESC LIMIT ?"
     params.append(limit)
 
     cursor.execute(query, params)
@@ -2270,6 +2310,109 @@ def _recalc_drug_weighted_cost_in_tx(cursor, drug_id, fallback_cost=None, now_st
     else:
         return
     cursor.execute("UPDATE drugs SET cost = ?, updated_at = ? WHERE id = ?", (new_wac, now_str or get_now_str(), drug_id))
+
+
+def _has_later_events_in_tx(cursor, drug_id, ts_str):
+    """Return True if drug_id has any active log or adjustment strictly after ts_str."""
+    if not drug_id or not ts_str:
+        return False
+    for tbl, cond in (
+        ("stock_in_logs", "AND (is_voided IS NULL OR is_voided = 0)"),
+        ("dispensing_logs", "AND (is_voided IS NULL OR is_voided = 0)"),
+        ("stock_adjustments", ""),
+    ):
+        cursor.execute(
+            f"SELECT 1 FROM {tbl} WHERE drug_id = ? AND created_at > ? {cond} LIMIT 1",
+            (drug_id, ts_str),
+        )
+        if cursor.fetchone():
+            return True
+    return False
+
+
+def _recompute_drug_log_balances_in_tx(cursor, drug_id):
+    """
+    Recompute balance_before and balance_after for all non-voided stock_in_logs
+    and dispensing_logs of `drug_id` in true chronological order:
+    (created_at ASC, RECEIVE -> ADJUST -> DISPENSE, id ASC).
+    """
+    if not drug_id:
+        return
+    cursor.execute("SELECT stock_qty FROM drugs WHERE id = ?", (drug_id,))
+    d_row = cursor.fetchone()
+    if not d_row:
+        return
+    current_stock = float(d_row[0] or 0.0)
+
+    cursor.execute(
+        "SELECT id, quantity, created_at FROM stock_in_logs WHERE drug_id = ? AND (is_voided IS NULL OR is_voided = 0)",
+        (drug_id,),
+    )
+    in_rows = cursor.fetchall()
+
+    cursor.execute(
+        "SELECT id, quantity_delta, created_at FROM stock_adjustments WHERE drug_id = ?",
+        (drug_id,),
+    )
+    adj_rows = cursor.fetchall()
+
+    cursor.execute(
+        "SELECT id, quantity, created_at FROM dispensing_logs WHERE drug_id = ? AND (is_voided IS NULL OR is_voided = 0)",
+        (drug_id,),
+    )
+    out_rows = cursor.fetchall()
+
+    sum_in = sum(float(r[1] or 0) for r in in_rows)
+    sum_adj = sum(float(r[1] or 0) for r in adj_rows)
+    sum_out = sum(float(r[1] or 0) for r in out_rows)
+
+    running = current_stock - (sum_in - sum_out + sum_adj)
+    if -1e-6 < running < 0:
+        running = 0.0
+
+    events = []
+    for r in in_rows:
+        events.append((r[2] or "", 0, int(r[0]), "RECEIVE", float(r[1] or 0)))
+    for r in adj_rows:
+        events.append((r[2] or "", 1, int(r[0]), "ADJUST", float(r[1] or 0)))
+    for r in out_rows:
+        events.append((r[2] or "", 2, int(r[0]), "DISPENSE", -float(r[1] or 0)))
+
+    events.sort(key=lambda x: (x[0], x[1], x[2]))
+
+    for _, _, row_id, kind, delta in events:
+        before = _clean_num(running)
+        running = running + delta
+        after = _clean_num(running)
+        if kind == "RECEIVE":
+            cursor.execute(
+                "UPDATE stock_in_logs SET balance_before = ?, balance_after = ? WHERE id = ?",
+                (before, after, row_id),
+            )
+        elif kind == "DISPENSE":
+            cursor.execute(
+                "UPDATE dispensing_logs SET balance_before = ?, balance_after = ? WHERE id = ?",
+                (before, after, row_id),
+            )
+
+
+def recompute_all_log_balances():
+    """Backfill chronological balance_before / balance_after for every drug in the database."""
+    with _db_write_lock:
+        conn = get_db()
+        cursor = conn.cursor()
+        try:
+            with conn:
+                cursor.execute("SELECT id FROM drugs")
+                drug_ids = [r[0] for r in cursor.fetchall()]
+                for did in drug_ids:
+                    _recompute_drug_log_balances_in_tx(cursor, did)
+            return True, len(drug_ids)
+        except Exception as e:
+            conn.rollback()
+            return False, str(e)
+        finally:
+            conn.close()
 
 
 def update_stock_in_log(log_id, quantity=None, lot_number=None, expiry_date=None,
@@ -2461,6 +2604,9 @@ def update_stock_in_log(log_id, quantity=None, lot_number=None, expiry_date=None
                     log_id
                 ))
 
+                if drug_id:
+                    _recompute_drug_log_balances_in_tx(cursor, drug_id)
+
                 cursor.execute("""
                     SELECT 
                         stock_in_logs.*,
@@ -2543,6 +2689,9 @@ def void_stock_in_log(log_id, reason="ยกเลิกรายการรั
                     SET is_voided = 1, void_reason = ?, voided_by = ?, voided_at = ?
                     WHERE id = ?
                 """, (reason.strip(), voided_by.strip(), now_str, log_id))
+
+                if drug_id:
+                    _recompute_drug_log_balances_in_tx(cursor, drug_id)
 
                 old_log["is_voided"] = 1
                 old_log["void_reason"] = reason.strip()
@@ -3491,6 +3640,7 @@ def adjust_drug_stock_total(drug_id: int, target_stock: float, reason: str = "�
 
                 _recalc_drug_weighted_cost_in_tx(cursor, drug_id, fallback_cost=drug.get("cost"), now_str=now_str)
                 sync_drug_master_fefo(drug_id, conn=conn)
+                _recompute_drug_log_balances_in_tx(cursor, drug_id)
 
             return True, {"drug_id": drug_id, "delta": _clean_num(delta), "stock_qty": target_val}
         except Exception as e:
@@ -3644,6 +3794,7 @@ def set_opening_balance(drug_id: int, new_opening_qty: float, fiscal_year: str =
 
                     _recalc_drug_weighted_cost_in_tx(cursor, drug_id, fallback_cost=drug.get("cost"), now_str=now_str)
                     sync_drug_master_fefo(drug_id, conn=conn)
+                    _recompute_drug_log_balances_in_tx(cursor, drug_id)
 
             return True, {
                 "drug_id": drug_id,

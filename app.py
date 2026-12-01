@@ -284,7 +284,8 @@ def stock_card_view():
         selected_drug_id = drugs[0]["id"] if drugs else None
 
     now = datetime.now()
-    default_start = database.normalize_ymd(request.args.get("start_date")) or f"{now.year}-{now.month:02d}-01"
+    fy_start_year = now.year if now.month >= 10 else now.year - 1
+    default_start = database.normalize_ymd(request.args.get("start_date")) or f"{fy_start_year}-10-01"
     default_end = database.normalize_ymd(request.args.get("end_date")) or now.strftime("%Y-%m-%d")
     unit_mode = (request.args.get("unit_mode") or "auto").strip().lower()
 
@@ -483,9 +484,9 @@ def export_stock_card_excel():
     ws.cell(row=r_idx, column=1, value=f"ยอดยกมา จากปีงบประมาณ {fiscal_year_text}").alignment = align_center
     ws.cell(row=r_idx, column=1).font = font_bold
     unit_cost = (drug.get("cost") if (drug.get("cost") is not None and drug.get("cost") > 0) else (drug.get("price") or 0.0)) or 0.0
-    opening_price_val = data.get("opening_value")
+    opening_price_val = data.get("opening_price")
     if opening_price_val is None:
-        opening_price_val = round(float(data.get("opening_balance") or 0) * float(data.get("opening_price") or unit_cost), 2)
+        opening_price_val = unit_cost
     try:
         op_num = float(opening_price_val)
         opening_price_cell = int(op_num) if op_num.is_integer() else round(op_num, 2)

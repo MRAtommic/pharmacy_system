@@ -997,7 +997,7 @@
                         ยอดยกมา จากปีงบประมาณ <span id="textFiscalYear" contenteditable="true">{{ opening_fiscal_year }}</span>
                     </td>
                     <td class="col-balance" id="cellOpeningBalance" onclick="openOpeningBalanceModal()" style="cursor: pointer;" title="คลิกเพื่อแก้ไขยอดยกมา">{{ opening_balance }}</td>
-                    <td class="col-price" id="cellOpeningPrice">{{ opening_value_formatted or '0' }}</td>
+                    <td class="col-price" id="cellOpeningPrice">{{ opening_price_formatted or '-' }}</td>
                     <td class="col-lot-exp" contenteditable="true" id="cellOpeningLotExp" title="คลิกเพื่อพิมพ์/แก้ไข Lot/Exp ยอดยกมา">{{ (opening_lot_exp if opening_lot_exp is defined else '-') | safe }}</td>
                     <td class="col-sign" contenteditable="true" id="signOpeningBalance" title="คลิกเพื่อพิมพ์/แก้ไขชื่อผู้ลงชื่อ">{{ opening_sign | default('') }}</td>
                 </tr>
@@ -1240,8 +1240,8 @@
                 ? Number(d.opening_price)
                 : ((packSize > 1) ? (rawCost * packSize) : rawCost);
             const openingBal = (d.opening_balance != null) ? Number(d.opening_balance) : 0;
-            const openingVal = (d.opening_value != null) ? Number(d.opening_value) : (openingBal * unitCost);
-            const openingPriceFormatted = d.opening_value_formatted || ((openingVal > 0 || openingBal === 0) ? formatBalanceValue(openingVal) : '-');
+            const openingPrice = (d.opening_price != null) ? Number(d.opening_price) : unitCost;
+            const openingPriceFormatted = d.opening_price_formatted || (openingPrice > 0 ? formatBalanceValue(openingPrice) : '-');
             const openingBalFormatted = (d.opening_balance != null) ? fmtQ(d.opening_balance) : '0';
 
             // 3. Build Opening Balance Row
