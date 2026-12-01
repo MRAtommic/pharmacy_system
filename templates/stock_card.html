@@ -910,9 +910,10 @@
                     <button type="button" class="btn-preset" onclick="setPreset('fiscal_year', 2569)">ปีงบ 69</button>
                     <button type="button" class="btn-preset" onclick="setPreset('fiscal_year', 2568)">ปีงบ 68</button>
                     <button type="button" class="btn-preset" onclick="setPreset('all')">ทั้งหมด</button>
-                    <select id="selectUnitMode" class="toolbar-select" style="max-width: 155px; margin-left: 0.25rem; display: {% if pack_size and pack_size > 1 %}inline-block{% else %}none{% endif %};" onchange="refreshStockCardData()" title="สลับการแสดงผลหน่วยนับ">
-                        <option value="auto" {% if unit_mode != 'unit' %}selected{% endif %}>หน่วยกล่อง ({{ pack_unit or 'กล่อง' }})</option>
-                        <option value="unit" {% if unit_mode == 'unit' %}selected{% endif %}>หน่วยย่อย ({{ base_unit or 'เม็ด/ขวด' }})</option>
+                    <select id="selectUnitMode" class="toolbar-select" style="max-width: 175px; margin-left: 0.25rem; display: {% if pack_size and pack_size > 1 %}inline-block{% else %}none{% endif %};" onchange="refreshStockCardData()" title="สลับการแสดงผลหน่วยนับ">
+                        <option value="auto" {% if request.args.get('unit_mode', 'auto') == 'auto' %}selected{% endif %}>อัตโนมัติ (ตามจำนวน)</option>
+                        <option value="pack" {% if request.args.get('unit_mode') == 'pack' %}selected{% endif %}>หน่วยกล่อง ({{ pack_unit or 'กล่อง' }})</option>
+                        <option value="unit" {% if request.args.get('unit_mode') == 'unit' %}selected{% endif %}>หน่วยย่อย ({{ base_unit or 'เม็ด/ขวด' }})</option>
                     </select>
                 </div>
             </div>
@@ -975,9 +976,6 @@
             </div>
         </div>
 
-        <!-- unit of the ledger (only when the drug is counted in boxes) -->
-        <div id="packNote" class="pack-note">{{ pack_note }}</div>
-
         <!-- 📊 Stock Ledger Table Grid -->
         <table class="ledger-table" id="ledgerTable">
             <thead>
@@ -986,7 +984,8 @@
                     <th class="col-particulars">รายการ</th>
                     <th class="col-qty-in">รับ</th>
                     <th class="col-qty-out">จ่าย</th>
-                    <th class="col-balance">คงเหลือ</th>
+                    {% set active_u = (pack_unit or 'กล่อง') if unit_mode == 'pack' else (base_unit or (selected_drug.unit if selected_drug else '')) %}
+                    <th class="col-balance" id="thBalanceHeader">คงเหลือ{% if active_u %}<span style="font-size: 11px; font-weight: 400;"> ({{ active_u }})</span>{% endif %}</th>
                     <th class="col-price">ราคา</th>
                     <th class="col-lot-exp">lot/exp.</th>
                     <th class="col-sign">ลงชื่อ</th>
@@ -999,7 +998,7 @@
                         ยอดยกมา จากปีงบประมาณ <span id="textFiscalYear" contenteditable="true">{{ opening_fiscal_year }}</span>
                     </td>
                     <td class="col-balance" id="cellOpeningBalance">{{ opening_balance }}</td>
-                    <td class="col-price" id="cellOpeningPrice">{{ opening_price_formatted or opening_value_formatted }}</td>
+                    <td class="col-price" id="cellOpeningPrice">{{ opening_value_formatted or '0' }}</td>
                     <td class="col-lot-exp" contenteditable="true" id="cellOpeningLotExp" title="คลิกเพื่อพิมพ์/แก้ไข Lot/Exp ยอดยกมา">{{ (opening_lot_exp if opening_lot_exp is defined else '-') | safe }}</td>
                     <td class="col-sign" contenteditable="true" id="signOpeningBalance" title="คลิกเพื่อพิมพ์/แก้ไขชื่อผู้ลงชื่อ">{{ opening_sign | default('') }}</td>
                 </tr>
@@ -1017,7 +1016,7 @@
                     <td class="col-qty-in">{{ tx.qty_in if tx.qty_in is not none else '-' }}</td>
                     <td class="col-qty-out">{{ tx.qty_out if tx.qty_out is not none else '-' }}</td>
                     <td class="col-balance">{{ tx.balance }}</td>
-                    <td class="col-price">{{ tx.price_formatted or tx.price or '-' }}</td>
+                    <td class="col-price">{{ tx.balance_value_formatted or tx.price_formatted or tx.price or '-' }}</td>
                     <td class="col-lot-exp">{{ tx.lot_exp_html | safe }}</td>
                     <td class="col-sign" contenteditable="true" title="คลิกเพื่อพิมพ์ชื่อ หรือเว้นว่างเพื่อเซ็นสด"></td>
                 </tr>
@@ -1177,17 +1176,15 @@
         function renderStockCard(d) {
             if (!d) return;
             const drug = d.drug || {};
-            const noteEl = document.getElementById('packNote');
-            if (noteEl) noteEl.innerText = d.pack_note || '';
 
             const unitSel = document.getElementById('selectUnitMode');
             if (unitSel) {
                 if (d.pack_size && Number(d.pack_size) > 1) {
                     const pUnit = d.pack_unit || 'กล่อง';
                     const bUnit = d.base_unit || drug.unit || 'หน่วย';
-                    unitSel.options[0].text = `หน่วยกล่อง (${pUnit})`;
-                    unitSel.options[1].text = `หน่วยย่อย (${bUnit})`;
-                    unitSel.value = (d.unit_mode === 'unit') ? 'unit' : 'auto';
+                    unitSel.options[0].text = `อัตโนมัติ (ตามจำนวน)`;
+                    unitSel.options[1].text = `หน่วยกล่อง (${pUnit})`;
+                    unitSel.options[2].text = `หน่วยย่อย (${bUnit})`;
                     unitSel.style.display = 'inline-block';
                 } else {
                     unitSel.style.display = 'none';
@@ -1196,6 +1193,11 @@
 
             // 1. Update header fields
             syncObStateFromCard(d);
+            const balTh = document.getElementById('thBalanceHeader');
+            if (balTh) {
+                const activeUnit = (d.unit_mode === 'pack') ? (d.pack_unit || 'กล่อง') : (d.base_unit || drug.unit || '');
+                balTh.innerHTML = activeUnit ? `คงเหลือ<span style="font-size: 11px; font-weight: 400;"> (${escapeHtml(activeUnit)})</span>` : 'คงเหลือ';
+            }
             const genericEl = document.getElementById('metaGenericName');
             if (genericEl) genericEl.innerText = drug.generic_name || drug.name || '-';
 
@@ -1245,7 +1247,7 @@
                 : ((packSize > 1) ? (rawCost * packSize) : rawCost);
             const openingBal = (d.opening_balance != null) ? Number(d.opening_balance) : 0;
             const openingVal = (d.opening_value != null) ? Number(d.opening_value) : (openingBal * unitCost);
-            const openingPriceFormatted = d.opening_price_formatted || ((unitCost > 0) ? formatBalanceValue(unitCost) : '-');
+            const openingPriceFormatted = d.opening_value_formatted || ((openingVal > 0 || openingBal === 0) ? formatBalanceValue(openingVal) : '-');
             const openingBalFormatted = (d.opening_balance != null) ? fmtQ(d.opening_balance) : '0';
 
             // 3. Build Opening Balance Row
@@ -1318,7 +1320,7 @@
                 const txPrice = (tx.price != null && Number(tx.price) > 0) ? Number(tx.price) : unitCost;
                 const balNum = (tx.balance != null) ? Number(tx.balance) : 0;
                 const balVal = (tx.balance_value != null) ? Number(tx.balance_value) : (balNum * txPrice);
-                const priceDisplay = tx.price_formatted || ((txPrice > 0) ? formatBalanceValue(txPrice) : '-');
+                const priceDisplay = tx.balance_value_formatted || ((balVal > 0 || balNum === 0) ? formatBalanceValue(balVal) : '-');
                 const balDisplay = (tx.balance != null) ? fmtQ(tx.balance) : '-';
                 const qtyInDisplay = (tx.qty_in != null) ? fmtQ(tx.qty_in) : '-';
                 const qtyOutDisplay = (tx.qty_out != null) ? fmtQ(tx.qty_out) : '-';

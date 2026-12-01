@@ -393,7 +393,7 @@ class PharmaCoreSystemTestSuite(unittest.TestCase):
         self.assertEqual(sc_xls.status_code, 200)
         wb_sc = openpyxl.load_workbook(io.BytesIO(sc_xls.data))
         ws_sc = wb_sc.active
-        self.assertEqual(ws_sc.cell(row=6, column=6).value, 15)
+        self.assertEqual(ws_sc.cell(row=6, column=6).value, 75)
 
         inv_xls = self.client.get("/api/export/inventory")
         self.assertEqual(inv_xls.status_code, 200)

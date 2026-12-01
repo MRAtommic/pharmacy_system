@@ -714,8 +714,8 @@
                     <div class="modal-section-title">1. ข้อมูลพื้นฐานของยา</div>
                     <div class="form-grid">
                         <div class="form-group">
-                            <label class="form-label">รหัสยา / บาร์โค้ด *</label>
-                            <input type="text" id="drugCodeInput" class="form-input" placeholder="เช่น MED-001 หรือ Barcode 13 หลัก">
+                            <label class="form-label">รหัสยา / บาร์โค้ด</label>
+                            <input type="text" id="drugCodeInput" class="form-input" placeholder="เช่น MED-001 (เว้นว่าง = สร้างอัตโนมัติ)">
                         </div>
                         <div class="form-group">
                             <label class="form-label">ชื่อยา *</label>
@@ -755,10 +755,12 @@
                         <div class="form-group">
                             <label class="form-label">ขนาดบรรจุ</label>
                             <input type="text" id="drugPackagingInput" class="form-input" placeholder="เช่น 10x10">
+                            <small style="font-size: 0.725rem; color: var(--text-muted); display: block; margin-top: 2px;">ข้อความสำหรับพิมพ์หัวใบ Stock Card</small>
                         </div>
                         <div class="form-group">
                             <label class="form-label">จำนวนต่อ 1 กล่อง</label>
                             <input type="number" id="drugPackSizeInput" class="form-input" min="2" step="any" placeholder="เช่น 100" oninput="onDrugPackSizeChange()">
+                            <small style="font-size: 0.725rem; color: var(--text-muted); display: block; margin-top: 2px;">ใส่เฉพาะยานับเป็นกล่อง (ถ้านับเป็นขวด/ชิ้นเดี่ยว ให้เว้นว่าง)</small>
                         </div>
                     </div>
 
@@ -792,6 +794,11 @@
                                 </select>
                                 <input type="text" id="drugCustomOpeningFiscalYearInput" class="form-input" placeholder="พ.ศ." style="display: none; width: 85px;" maxlength="4" oninput="onCustomOpeningFiscalYearInput(this.value)">
                             </div>
+                        </div>
+                        <div class="form-group" id="drugReceivedDateGroup">
+                            <label class="form-label"><i class="far fa-calendar-check"></i> วันที่รับยาเข้า (ถ้ามี)</label>
+                            <input type="date" id="drugReceivedDateInput" class="form-input">
+                            <small style="font-size: 0.725rem; color: var(--text-muted); display: block; margin-top: 2px;">ระบุวันที่ถ้ารับเข้าในงวดนี้ (เว้นว่าง = นับเป็นยอดยกมา)</small>
                         </div>
                         <div class="form-group">
                             <label class="form-label">หน่วยนับ *</label>
@@ -1694,6 +1701,17 @@
                             <label class="form-label" id="stockInCostLabel">ราคาทุน (บาท)</label>
                             <input type="number" step="any" id="stockInCostInput" class="form-input" placeholder="เช่น 2.50" oninput="calcStockInTotal()">
                         </div>
+
+                        <div class="form-group col-span-2">
+                            <label class="form-label" style="display: flex; align-items: center; justify-content: space-between;">
+                                <span><i class="far fa-clock"></i> วันที่และเวลารับเข้า (ย้อนหลังได้)</span>
+                                <button type="button" class="btn-link" onclick="setStockInNow()" style="font-size: 0.75rem; color: var(--accent-strong); background: none; border: none; cursor: pointer; text-decoration: underline; padding: 0;">ตั้งเป็นปัจจุบัน</button>
+                            </label>
+                            <div style="display: flex; gap: 0.5rem;">
+                                <input type="date" id="stockInDateInput" class="form-input" style="flex: 1.2;">
+                                <input type="time" id="stockInTimeInput" class="form-input" step="1" style="flex: 0.9;">
+                            </div>
+                        </div>
                     </div>
 
                     <!-- SECTION 3: แหล่งที่มาและผู้ตรวจรับ -->
@@ -1730,6 +1748,7 @@
                                     </select>
                                     <input type="text" id="stockInCustomCarriedYearInput" class="form-input" placeholder="พ.ศ. เช่น 2564" style="display: none; width: 110px;" maxlength="4" oninput="onStockInCustomCarriedYearInput(this.value)">
                                 </div>
+                                <small style="font-size: 0.725rem; color: var(--text-muted); display: block; margin-top: 3px;">ใช้บันทึกยอดยกมาจากปีงบก่อน เพื่อแสดงเป็นยอดยกมาใน Stock Card</small>
                             </div>
 
                             <!-- Company Details when "บริษัท" is selected -->

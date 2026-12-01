@@ -1003,12 +1003,47 @@ def add_drug(data):
         init_cost = float(data.get("cost") or 0.0)
         init_loc = (data.get("location") or "ตู้เก็บยาหลัก").strip()
         lot_qr = f"{code}#{init_lot}"
+
+        received_at = str(data.get("received_date") or data.get("created_at") or "").strip().replace("T", " ")
+        if received_at:
+            if len(received_at) == 10:
+                received_at = f"{received_at} {now[11:]}"
+            elif len(received_at) == 16:
+                received_at = f"{received_at}:00"
+        lot_created_at = received_at or now
+
         cursor.execute("""
             INSERT OR IGNORE INTO drug_lots (
                 drug_id, lot_number, stock_qty, initial_qty, cost_per_unit,
                 expiry_date, location, qr_payload, created_at, updated_at, is_active
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-        """, (drug_id, init_lot, init_stock, init_stock, init_cost, init_exp, init_loc, lot_qr, now, now))
+        """, (drug_id, init_lot, init_stock, init_stock, init_cost, init_exp, init_loc, lot_qr, lot_created_at, now))
+        lot_id = cursor.lastrowid
+
+        if received_at and init_stock > 0:
+            cursor.execute("""
+                INSERT INTO stock_in_logs (
+                    drug_id, drug_code, drug_name, lot_number, lot_id, quantity,
+                    balance_before, balance_after, cost_per_unit, total_cost,
+                    supplier, expiry_date, received_by, notes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                drug_id,
+                code,
+                data.get("name", "").strip(),
+                init_lot,
+                lot_id,
+                init_stock,
+                0,
+                init_stock,
+                init_cost,
+                round(float(init_stock) * init_cost, 2),
+                (data.get("supplier") or "องค์การเภสัชกรรม (GPO)").strip(),
+                init_exp,
+                (data.get("received_by") or "ผู้ดูแลระบบคลังยา").strip(),
+                (data.get("notes") or "รับเข้าตอนเพิ่มรายการยา").strip(),
+                received_at,
+            ))
     conn.close()
     return get_drug_by_id(drug_id)
 
@@ -1977,7 +2012,7 @@ def get_dashboard_stats():
 # Stock In / Receiving & Lot Management Flow
 # ─────────────────────────────────────────────────────────────
 
-def stock_in(drug_id_or_code, quantity, lot_number="", cost_per_unit=None, expiry_date=None, supplier="องค์การเภสัชกรรม (GPO)", received_by="เภสัชกร/เจ้าหน้าที่", notes=""):
+def stock_in(drug_id_or_code, quantity, lot_number="", cost_per_unit=None, expiry_date=None, supplier="องค์การเภสัชกรรม (GPO)", received_by="เภสัชกร/เจ้าหน้าที่", notes="", created_at=None):
     """
     Atomically add received stock into inventory and record a Stock In log.
     Thread-safe and race-condition protected.
@@ -1998,6 +2033,14 @@ def stock_in(drug_id_or_code, quantity, lot_number="", cost_per_unit=None, expir
         conn = get_db()
         cursor = conn.cursor()
         now = get_now_str()
+        log_created_at = str(created_at or "").strip().replace("T", " ")
+        if log_created_at:
+            if len(log_created_at) == 10:
+                log_created_at = f"{log_created_at} {now[11:]}"
+            elif len(log_created_at) == 16:
+                log_created_at = f"{log_created_at}:00"
+        else:
+            log_created_at = now
 
         try:
             with conn:
@@ -2112,7 +2155,7 @@ def stock_in(drug_id_or_code, quantity, lot_number="", cost_per_unit=None, expir
                     incoming_exp,
                     received_by or "เภสัชกร/เจ้าหน้าที่",
                     notes or "",
-                    now
+                    log_created_at
                 ))
                 log_id = cursor.lastrowid
 
@@ -2918,25 +2961,66 @@ def get_stock_card_data(drug_id: int, start_date: str = None, end_date: str = No
 
     opening_price = _clean_num(round(unit_cost, 4)) if unit_cost else 0
     opening_price_formatted = format_balance_val(opening_price)
+    opening_value = round(opening_balance * unit_cost, 2)
+    opening_value_formatted = format_balance_val(opening_value)
 
     running_balance = opening_balance
+    running_value = float(opening_value)
     for item in items:
-        running_balance = _clean_num(running_balance + (item["qty_in"] or 0) - (item["qty_out"] or 0))
+        q_in = float(item["qty_in"] or 0)
+        q_out = float(item["qty_out"] or 0)
+        running_balance = _clean_num(running_balance + q_in - q_out)
         item["balance"] = running_balance
         item_p = item.get("price") if (item.get("price") is not None and item.get("price") > 0) else unit_cost
         item["price"] = item_p
         item["price_formatted"] = format_balance_val(item_p)
-        item["balance_value"] = round(running_balance * item_p, 2)
-        item["balance_value_formatted"] = format_balance_val(item["balance_value"])
 
-    opening_value = round(opening_balance * unit_cost, 2)
-    opening_value_formatted = format_balance_val(opening_value)
+        if running_balance <= 0:
+            running_value = 0.0
+        elif item["type"] == "RECEIVE":
+            row_tot = float(item.get("total_price") or 0)
+            running_value += row_tot if row_tot > 0 else (q_in * float(item_p or 0))
+        elif item["type"] == "ADJUST":
+            if q_in > 0:
+                running_value += q_in * float(item_p or 0)
+            else:
+                avg_u = (running_value / (running_balance + q_out)) if (running_balance + q_out) > 0 else float(item_p or 0)
+                running_value = max(0.0, running_value - q_out * avg_u)
+        else:
+            row_u = float(item.get("price") or 0)
+            if row_u <= 0:
+                row_u = (running_value / (running_balance + q_out)) if (running_balance + q_out) > 0 else float(unit_cost or 0)
+            running_value = max(0.0, running_value - q_out * row_u)
+
+        item["balance_value"] = round(running_value, 2)
+        item["balance_value_formatted"] = format_balance_val(item["balance_value"])
 
     pack_size = drug.get("pack_size") or 0
     pack_unit = ""
     pack_note = ""
     base_unit = (drug.get("unit") or "หน่วย").strip() or "หน่วย"
-    use_pack = bool(pack_size and pack_size > 1 and str(unit_mode or "auto").lower() != "unit")
+    req_mode = str(unit_mode or "auto").lower()
+    if pack_size and pack_size > 1:
+        if req_mode == "pack":
+            use_pack = True
+        elif req_mode == "unit":
+            use_pack = False
+        else:
+            def _is_whole_pack(val):
+                if val is None or val == 0:
+                    return True
+                q = float(val) / float(pack_size)
+                return abs(q - round(q)) < 1e-6
+
+            all_whole = _is_whole_pack(opening_balance) and all(
+                _is_whole_pack(it.get("qty_in"))
+                and _is_whole_pack(it.get("qty_out"))
+                and _is_whole_pack(it.get("balance"))
+                for it in items
+            )
+            use_pack = all_whole
+    else:
+        use_pack = False
     if pack_size and pack_size > 1:
         pack_unit = (drug.get("pack_unit") or "กล่อง").strip() or "กล่อง"
         if base_unit == pack_unit:
@@ -2971,7 +3055,7 @@ def get_stock_card_data(drug_id: int, start_date: str = None, end_date: str = No
             item["price"] = pack_price
             item["price_formatted"] = format_balance_val(pack_price)
             if item["balance"] is not None:
-                item["balance_value"] = _clean_num(round(item["balance"] * pack_price, 2))
+                item["balance_value"] = _clean_num(item.get("balance_value", 0))
                 item["balance_value_formatted"] = format_balance_val(item["balance_value"])
 
         opening_balance = _to_pack(opening_balance)

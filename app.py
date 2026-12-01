@@ -470,12 +470,6 @@ def export_stock_card_excel():
     ws["A3"].font = font_regular
     ws["A3"].alignment = align_left
 
-    if data.get("pack_note"):
-        ws.merge_cells("A4:H4")
-        ws["A4"] = data["pack_note"]
-        ws["A4"].font = font_regular
-        ws["A4"].alignment = align_left
-
     headers = ["วัน/เดือน/ปี", "รายการ", "รับ", "จ่าย", "คงเหลือ", "ราคา", "lot/exp.", "ลงชื่อ"]
     for col_num, header in enumerate(headers, 1):
         cell = ws.cell(row=5, column=col_num, value=header)
@@ -489,9 +483,9 @@ def export_stock_card_excel():
     ws.cell(row=r_idx, column=1, value=f"ยอดยกมา จากปีงบประมาณ {fiscal_year_text}").alignment = align_center
     ws.cell(row=r_idx, column=1).font = font_bold
     unit_cost = (drug.get("cost") if (drug.get("cost") is not None and drug.get("cost") > 0) else (drug.get("price") or 0.0)) or 0.0
-    opening_price_val = data.get("opening_price")
+    opening_price_val = data.get("opening_value")
     if opening_price_val is None:
-        opening_price_val = unit_cost
+        opening_price_val = round(float(data.get("opening_balance") or 0) * float(data.get("opening_price") or unit_cost), 2)
     try:
         op_num = float(opening_price_val)
         opening_price_cell = int(op_num) if op_num.is_integer() else round(op_num, 2)
@@ -549,9 +543,9 @@ def export_stock_card_excel():
             qty_out = tx.get("qty_out") or tx.get("quantity") or "-"
             part = f"รับจาก...-.....GPO/...-.....บริษัท/จ่าย...{qty_out}....."
 
-        tx_price_val = tx.get("price")
-        if tx_price_val is None or tx_price_val == "" or float(tx_price_val or 0) <= 0:
-            tx_price_val = opening_price_cell if isinstance(opening_price_cell, (int, float)) else 0
+        tx_price_val = tx.get("balance_value")
+        if tx_price_val is None or tx_price_val == "":
+            tx_price_val = round(float(tx.get("balance") or 0) * float(tx.get("price") or unit_cost or 0), 2)
         try:
             tp_num = float(tx_price_val)
             if tp_num <= 0:
@@ -1074,6 +1068,10 @@ def create_drug():
         except (TypeError, ValueError):
             return jsonify({"ok": False, "error": "จำนวนสต็อกต้องเป็นตัวเลข"}), 400
 
+    u = current_user()
+    if data.get("received_date") and not data.get("received_by"):
+        data["received_by"] = (u.get("name") or u.get("email") or "ผู้ดูแลระบบคลังยา (Admin)") if u else "ผู้ดูแลระบบคลังยา (Admin)"
+
     try:
         new_drug = database.add_drug(data)
     except sqlite3.IntegrityError:
@@ -1565,7 +1563,8 @@ def stock_in_endpoint():
         expiry_date=expiry_date,
         supplier=supplier,
         received_by=received_by,
-        notes=notes
+        notes=notes,
+        created_at=data.get("created_at")
     )
 
     if not success:

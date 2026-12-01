@@ -899,6 +899,8 @@ function openAddDrugModal() {
     if (formId) formId.value = '';
     const lotInput = document.getElementById('drugLotInput');
     if (lotInput) lotInput.value = '';
+    const recDateInput = document.getElementById('drugReceivedDateInput');
+    if (recDateInput) recDateInput.value = '';
     const fySelect = document.getElementById('drugOpeningFiscalYearInput');
     if (fySelect) fySelect.value = '2569';
     const customFyInput = document.getElementById('drugCustomOpeningFiscalYearInput');
@@ -928,6 +930,8 @@ function setDrugStockFieldMode(isEdit) {
     if (unitSel) unitSel.dataset.edit = isEdit ? '1' : '';   // the stock can only be typed when a drug is created
     const obBtn = document.getElementById('btnOpenAdjustFromDrugModal');
     if (obBtn) obBtn.style.display = isEdit ? 'inline-flex' : 'none';
+    const recDateGroup = document.getElementById('drugReceivedDateGroup');
+    if (recDateGroup) recDateGroup.style.display = isEdit ? 'none' : '';
 }
 
 function openOpeningBalanceFromDrugModal() {
@@ -1117,10 +1121,18 @@ async function saveDrug(e) {
         showToast('กรุณากรอกชื่อยา', 'warning');
         return;
     }
+    if (payload.pack_size && payload.pack_size > 1 && ['กล่อง', 'ลัง', 'แพ็ค'].includes(payload.unit)) {
+        showToast('เมื่อระบุ "จำนวนต่อ 1 กล่อง" ช่อง "หน่วยนับ *" ต้องเป็นหน่วยย่อย (เช่น เม็ด, แคปซูล, ขวด)', 'warning', 6000);
+        return;
+    }
     if (isEdit) {
         delete payload.stock_qty;   // balance is managed through lots / receiving, never overwritten here
-    } else if (payload.pack_size) {
-        payload.stock_input_unit = document.getElementById('drugStockUnitSelect')?.value || 'unit';
+    } else {
+        const recDate = getVal('drugReceivedDateInput');
+        if (recDate) payload.received_date = recDate;
+        if (payload.pack_size) {
+            payload.stock_input_unit = document.getElementById('drugStockUnitSelect')?.value || 'unit';
+        }
     }
 
     try {
@@ -4272,11 +4284,23 @@ function openStockInModal(drugId = null) {
     }
 
     setStockInSupplierType('GPO');
+    setStockInNow();
 
     calcStockInTotal();
 
     const modal = document.getElementById('stockInModal');
     if (modal) modal.classList.add('active');
+}
+
+function setStockInNow() {
+    const now = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    const dStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const tStr = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    const dEl = document.getElementById('stockInDateInput');
+    const tEl = document.getElementById('stockInTimeInput');
+    if (dEl) dEl.value = dStr;
+    if (tEl) tEl.value = tStr;
 }
 
 function closeStockInModal() {
@@ -4461,6 +4485,11 @@ async function submitStockIn(e) {
     const supplier = (document.getElementById('stockInSupplierInput')?.value || '').trim();
     const receivedBy = (document.getElementById('stockInReceivedByInput')?.value || '').trim();
     const notes = (document.getElementById('stockInNotesInput')?.value || '').trim();
+    const dateVal = (document.getElementById('stockInDateInput')?.value || '').trim();
+    let timeVal = (document.getElementById('stockInTimeInput')?.value || '').trim();
+    if (!timeVal) timeVal = '00:00:00';
+    else if (timeVal.length === 5) timeVal = `${timeVal}:00`;
+    const createdAtVal = dateVal ? `${dateVal} ${timeVal}` : '';
 
     const btn = document.getElementById('btnSubmitStockIn');
     const origText = btn ? btn.innerHTML : '';
@@ -4482,7 +4511,8 @@ async function submitStockIn(e) {
                 input_unit: stockInUsesPack() ? 'pack' : 'unit',   // quantity and cost are typed per box when 'pack'
                 supplier: supplier,
                 received_by: receivedBy,
-                notes: notes
+                notes: notes,
+                created_at: createdAtVal
             })
         });
 
